@@ -2,25 +2,59 @@
   "name": "tistory",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=20.9.0"
+  },
   "scripts": {
-    "dev": "next dev",
+    "dev": "node scripts/studio.mjs",
+    "dev:web": "next dev -H 127.0.0.1 -p 3100",
+    "worker": "tsx scripts/worker.ts",
+    "studio": "node scripts/studio.mjs",
+    "studio:stop": "node scripts/studio-stop.mjs",
+    "studio:start": "node scripts/studio.mjs --production",
+    "studio:restart": "node scripts/studio-stop.mjs && node scripts/studio.mjs",
     "build": "next build",
-    "start": "next start",
-    "lint": "eslint"
+    "start": "next start -H 127.0.0.1 -p 3100",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint",
+    "test": "tsx --test tests/*.test.ts",
+    "test:e2e": "tsx scripts/editor-smoke.ts",
+    "verify:fast": "npm run typecheck && npm run lint && npm test",
+    "verify": "npm run verify:fast && npm run build",
+    "verify:e2e": "npm run verify && npm run test:e2e",
+    "seed": "tsx scripts/seed.ts",
+    "tistory:login": "tsx scripts/tistory-login.ts",
+    "tistory:inspect": "tsx scripts/tistory-inspect.ts",
+    "tistory:captcha": "tsx scripts/tistory-captcha-status.ts",
+    "tistory:verify-scheduled": "tsx scripts/tistory-verify-scheduled.ts",
+    "tistory:diagnose-publish": "tsx scripts/tistory-diagnose-publish.ts",
+    "backfill:urls": "tsx scripts/backfill-urls.ts"
   },
   "dependencies": {
-    "next": "16.2.6",
+    "@anthropic-ai/bedrock-sdk": "^0.29.1",
+    "@next/env": "16.2.10",
+    "@tailwindcss/typography": "^0.5.19",
+    "better-sqlite3": "^12.9.0",
+    "clsx": "^2.1.1",
+    "googleapis": "^171.4.0",
+    "lucide-react": "^1.14.0",
+    "next": "16.2.10",
+    "playwright": "^1.60.0",
     "react": "19.2.4",
-    "react-dom": "19.2.4"
+    "react-dom": "19.2.4",
+    "sharp": "^0.34.5",
+    "tailwind-merge": "^3.6.0"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
+    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.2.6",
+    "eslint-config-next": "16.2.10",
     "tailwindcss": "^4",
+    "tsx": "^4.21.0",
     "typescript": "^5"
   }
 }

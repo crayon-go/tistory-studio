@@ -1,0 +1,34 @@
+import type { JobRecord } from "./jobs";
+import type { DraftJobPayload, DraftProgressDetail } from "./draft-worker";
+
+export interface DraftJobView {
+  id: number;
+  status: JobRecord["status"];
+  cancelRequested: boolean;
+  payload: DraftJobPayload;
+  progress: DraftProgressDetail | null;
+  result: { draftId: number } | null;
+  error: string | null;
+}
+
+export function projectDraftJob(job: JobRecord): DraftJobView {
+  if (job.type !== "draft" || job.queue_version !== 1) {
+    throw new Error(`Job ${job.id} is not a durable draft job`);
+  }
+  return {
+    id: job.id,
+    status: job.status,
+    cancelRequested: job.cancel_requested_at_ms !== null,
+    payload: parseJson(job.payload) as DraftJobPayload,
+    progress: job.progress
+      ? ((parseJson(job.progress) as { detail?: DraftProgressDetail }).detail ?? null)
+      : null,
+    result: job.result ? (parseJson(job.result) as { draftId: number }) : null,
+    error: job.error,
+  };
+}
+
+function parseJson(value: string | null): unknown {
+  if (!value) return null;
+  return JSON.parse(value) as unknown;
+}

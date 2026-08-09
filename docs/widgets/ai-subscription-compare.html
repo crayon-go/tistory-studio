@@ -1,0 +1,76 @@
+<!-- ================================================================
+  AI 구독 요금 비교기 위젯 v1
+  - 티스토리 글 HTML 모드에서 본문에 통째로 붙여넣는 독립형 위젯.
+  - 사용 패턴을 고르면 월 비용 합계와 추천 조합을 보여준다.
+  - 가격 갱신: PLANS 배열의 숫자만 수정 (USD/월, 2026-07 공식 요금 기준).
+  - 타겟 글: /337 (ChatGPT 무료 vs Plus vs Pro), Claude 요금 비교 글 등
+================================================================ -->
+<div id="dal-sub-cmp" style="border:1px solid #e2e8f0;border-radius:12px;padding:20px;margin:24px 0;background:#f8fafc;font-size:14.5px;line-height:1.7;color:#1e293b;">
+  <div style="font-weight:700;font-size:16px;margin-bottom:4px;color:#0f172a;">🧾 AI 구독 요금 비교기</div>
+  <div style="font-size:12.5px;color:#64748b;margin-bottom:14px;">쓰고 싶은 서비스를 체크하면 월 구독 비용 합계를 원화로 보여줍니다. (가격: 2026-07 공식 요금 기준)</div>
+
+  <div id="dal-plans" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;"></div>
+
+  <label style="display:block;margin-bottom:12px;">
+    <span style="font-size:12px;color:#475569;">환율 (₩/$) </span>
+    <input id="dal-sub-fx" type="number" min="0" value="1380" style="width:90px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:8px;font-size:13.5px;">
+  </label>
+
+  <div style="background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;">
+    <div style="font-size:13px;color:#64748b;">월 구독 합계</div>
+    <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;">
+      <span id="dal-sub-krw" style="font-size:24px;font-weight:800;color:#0f172a;">0원</span>
+      <span id="dal-sub-usd" style="font-size:14px;color:#64748b;">($0)</span>
+      <span id="dal-sub-year" style="font-size:12.5px;color:#94a3b8;"></span>
+    </div>
+  </div>
+
+  <div style="font-size:11.5px;color:#94a3b8;margin-top:10px;">
+    ※ 참고용입니다. 연간 결제 할인·팀 요금제·프로모션 미반영. 정확한 요금은 공식 페이지 확인.
+  </div>
+</div>
+<script>
+(function dalInit() {
+  // USD/월. 2026-07 공식 요금 기준 — 갱신 시 여기만 수정.
+  var PLANS = [
+    { id: "chatgpt-plus", name: "ChatGPT Plus", usd: 20 },
+    { id: "chatgpt-pro", name: "ChatGPT Pro", usd: 200 },
+    { id: "claude-pro", name: "Claude Pro", usd: 20 },
+    { id: "claude-max", name: "Claude Max (5x)", usd: 100 },
+    { id: "gemini-advanced", name: "Gemini Advanced", usd: 20 },
+    { id: "perplexity-pro", name: "Perplexity Pro", usd: 20 },
+    { id: "cursor-pro", name: "Cursor Pro", usd: 20 },
+    { id: "copilot-pro", name: "GitHub Copilot Pro", usd: 10 }
+  ];
+  // 붙여넣기 위치에 따라 script가 div보다 앞에 올 수 있다 — DOM 준비를 기다린다.
+  var root = document.getElementById("dal-sub-cmp");
+  if (!root) {
+    document.addEventListener("DOMContentLoaded", dalInit);
+    return;
+  }
+  if (root.getAttribute("data-dal-init")) return; // 중복 초기화 방지
+  root.setAttribute("data-dal-init", "1");
+  var box = document.getElementById("dal-plans");
+  PLANS.forEach(function (p) {
+    var label = document.createElement("label");
+    label.style.cssText = "display:flex;align-items:center;gap:8px;padding:8px 12px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;cursor:pointer;";
+    label.innerHTML =
+      '<input type="checkbox" data-usd="' + p.usd + '" style="accent-color:#6366f1;">' +
+      '<span style="flex:1;">' + p.name + '</span>' +
+      '<span style="color:#64748b;font-size:13px;">$' + p.usd + '/월</span>';
+    box.appendChild(label);
+  });
+  function fmt(n, d) { return n.toLocaleString("ko-KR", { maximumFractionDigits: d == null ? 0 : d }); }
+  function calc() {
+    var usd = 0;
+    box.querySelectorAll("input:checked").forEach(function (c) { usd += Number(c.getAttribute("data-usd")) || 0; });
+    var fx = Math.max(0, Number(document.getElementById("dal-sub-fx").value) || 0);
+    document.getElementById("dal-sub-krw").textContent = "약 " + fmt(usd * fx) + "원";
+    document.getElementById("dal-sub-usd").textContent = "($" + fmt(usd) + ")";
+    document.getElementById("dal-sub-year").textContent = usd > 0 ? "연간 약 " + fmt(usd * fx * 12) + "원" : "";
+  }
+  box.addEventListener("change", calc);
+  document.getElementById("dal-sub-fx").addEventListener("input", calc);
+  calc();
+})();
+</script>

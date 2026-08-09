@@ -1,0 +1,621 @@
+import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG, DRAFT_SYSTEM_PROMPT } from "./anthropic";
+import { db } from "./db";
+import { inheritDraftContentAudit, insertDraftContentAudit } from "./content-audit-store";
+import { CONTENT_POLICY_VERSION, type ContentEvidenceBundle } from "./content-policy";
+import { normalizeDraftStructure } from "./draft-structure";
+import { upsertExperimentSnapshot } from "./experiment-log";
+import { buildFactSheet, factSheetEvidenceBundle, formatFactSheet } from "./fact-sheet";
+import { humanizeDraftBody, type HumanizeResult } from "./humanize";
+import { appendRelatedPostsToBody, linkCandidatesForTopic } from "./internal-links";
+import { NonRetryableJobError, type JobHandler, type JobHandlerContext } from "./job-worker";
+import { pickXmlTag } from "./llm-output";
+import {
+  persistThumbnailAtomically,
+  thumbnailUrl,
+} from "./thumbnail-storage";
+import {
+  generateAllThumbnailsStreaming,
+  SLOT_DEFINITIONS,
+  type DraftContext,
+  type GeneratedThumbnailCandidate,
+  type SlotKey,
+  type SlotResult,
+} from "./thumbnails";
+import { PRIMARY_SLOT, type ThumbnailCandidate } from "./thumbnails-types";
+import { canTransitionTopicStatus, transitionTopicStatus } from "./topic-state";
+import { recordUsage } from "./usage";
+import { repairDraft as runDraftRepair, type DraftRepairOutcome } from "./draft-repair";
+import { reviewDraft as runDraftEditorialReview, type DraftEditorialOutcome } from "./draft-editorial";
+import { EDITORIAL_RUBRIC_VERSION } from "./editorial-policy";
+
+const MAX_TOKENS = 24_000;
+const TOKEN_PER_CHAR = 1.2;
+const ESTIMATED_TOTAL_TOKENS = 5_000;
+const PROGRESS_INTERVAL_MS = 750;
+
+interface DraftTopic {
+  id: number;
+  title: string;
+  keyword: string | null;
+  category: string;
+  difficulty: number;
+  status: string;
+}
+
+export interface DraftJSON {
+  title: string;
+  meta_description: string;
+  tags: string[];
+  body_md: string;
+}
+
+interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
+}
+
+interface GeneratedDraft {
+  draft: DraftJSON;
+  usage: Usage;
+  provenance?: {
+    evidenceBundle: ContentEvidenceBundle;
+    collectionErrors: string[];
+    generatedAt: string;
+    modelId: string;
+  };
+}
+
+interface CachedSlotState {
+  key: SlotKey;
+  status: "pending" | "done" | "failed";
+  candidate?: ThumbnailCandidate;
+  error?: string;
+}
+
+export interface DraftJobPayload {
+  topicId: number;
+  expectedDraft: { id: number; revision: number } | null;
+}
+
+export interface DraftProgressDetail {
+  topicId: number;
+  draftId: number | null;
+  phase: "drafting" | "humanizing" | "repairing" | "editorial" | "thumbnailing";
+  startedAt: number;
+  outputTokens: number;
+  outputChars: number;
+  estimatedTotal: number;
+  lastTokenAt: number;
+  thumbsDone: number;
+  thumbsFailed: number;
+  thumbsTotal: number;
+  warning?: string;
+}
+
+export interface DraftWorkerDependencies {
+  generateDraft: (
+    topic: DraftTopic,
+    signal: AbortSignal,
+    onProgress: (outputChars: number) => void
+  ) => Promise<GeneratedDraft>;
+  humanize: (input: {
+    bodyMd: string;
+    title: string;
+    keyword: string | null;
+    signal: AbortSignal;
+    onProgress: (outputChars: number) => void;
+  }) => Promise<HumanizeResult>;
+  generateThumbnails: (
+    draft: DraftContext,
+    signal: AbortSignal
+  ) => AsyncGenerator<SlotResult>;
+  persistCandidate: (
+    draftId: number,
+    key: SlotKey,
+    candidate: GeneratedThumbnailCandidate
+  ) => Promise<ThumbnailCandidate>;
+  repairDraft?: (input: {
+    draftId: number;
+    expectedRevision: number;
+    signal: AbortSignal;
+  }) => Promise<DraftRepairOutcome>;
+  editorialReview?: (input: {
+    draftId: number;
+    expectedRevision: number;
+    signal: AbortSignal;
+    jobId: number;
+    progress: JobHandlerContext["progress"];
+  }) => Promise<DraftEditorialOutcome>;
+}
+
+const defaultDependencies: DraftWorkerDependencies = {
+  generateDraft: generateDraftWithClaude,
+  humanize: humanizeDraftBody,
+  generateThumbnails: generateAllThumbnailsStreaming,
+  persistCandidate,
+  repairDraft: ({ draftId, expectedRevision, signal }) =>
+    runDraftRepair({ draftId, expectedRevision, regenerateImage: false }, undefined, { signal }),
+  editorialReview: ({ draftId, expectedRevision, signal, jobId, progress }) =>
+    runDraftEditorialReview({ draftId, expectedRevision }, undefined, { signal, jobId, progress }),
+};
+
+export function createDraftJobHandler(
+  dependencies: DraftWorkerDependencies = defaultDependencies
+): JobHandler {
+  return async (context) => handleDraftJob(context, dependencies);
+}
+
+export const draftJobHandler = createDraftJobHandler();
+
+async function handleDraftJob(
+  context: JobHandlerContext,
+  dependencies: DraftWorkerDependencies
+): Promise<{ draftId: number }> {
+  const payload = parsePayload(context.payload);
+  const conn = db();
+  const topic = conn
+    .prepare("SELECT id, title, keyword, category, difficulty, status FROM topics WHERE id = ?")
+    .get(payload.topicId) as DraftTopic | undefined;
+  if (!topic) throw new Error("topic not found");
+  if (topic.status !== "drafting") {
+    const resumed = context.job.attempts > 1 && canTransitionTopicStatus(topic.status, "drafting");
+    if (!resumed) throw new Error(`draft job cannot run while topic is ${topic.status}`);
+    transitionTopicStatus(conn, topic.id, "drafting");
+    topic.status = "drafting";
+  }
+
+  const startedAt = context.job.started_at_ms ?? Date.now();
+  const progress: DraftProgressDetail = {
+    topicId: topic.id,
+    draftId: null,
+    phase: "drafting",
+    startedAt,
+    outputTokens: 0,
+    outputChars: 0,
+    estimatedTotal: ESTIMATED_TOTAL_TOKENS,
+    lastTokenAt: startedAt,
+    thumbsDone: 0,
+    thumbsFailed: 0,
+    thumbsTotal: SLOT_DEFINITIONS.length,
+  };
+  let lastProgressAt = 0;
+  const publishProgress = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
+    lastProgressAt = now;
+    const completed = progress.phase === "thumbnailing"
+      ? progress.thumbsDone + progress.thumbsFailed
+      : progress.outputTokens;
+    const total = progress.phase === "thumbnailing"
+      ? Math.max(1, progress.thumbsTotal)
+      : progress.estimatedTotal;
+    context.progress({
+      current: completed,
+      total,
+      percent: Math.min(99, Math.round((completed / total) * 100)),
+      message: phaseMessage(progress.phase),
+      detail: { ...progress },
+    });
+    context.signal.throwIfAborted();
+  };
+
+  let committedDraftId: number | null = null;
+  try {
+    publishProgress(true);
+    const generated = await dependencies.generateDraft(topic, context.signal, (chars) => {
+      progress.outputChars = chars;
+      progress.outputTokens = Math.round(chars * TOKEN_PER_CHAR);
+      progress.lastTokenAt = Date.now();
+      publishProgress();
+    });
+    context.signal.throwIfAborted();
+
+    let finalBody = generated.draft.body_md;
+    progress.phase = "humanizing";
+    progress.lastTokenAt = Date.now();
+    publishProgress(true);
+    try {
+      const humanized = await dependencies.humanize({
+        bodyMd: generated.draft.body_md,
+        title: generated.draft.title,
+        keyword: topic.keyword,
+        signal: context.signal,
+        onProgress: () => {
+          progress.lastTokenAt = Date.now();
+          publishProgress();
+        },
+      });
+      context.signal.throwIfAborted();
+      finalBody = humanized.body_md;
+      recordUsage({
+        feature: "humanize",
+        model: DRAFT_MODEL_ID,
+        topicId: topic.id,
+        inputTokens: humanized.usage.inputTokens,
+        outputTokens: humanized.usage.outputTokens,
+        cacheReadTokens: humanized.usage.cacheReadTokens,
+        cacheCreateTokens: humanized.usage.cacheCreateTokens,
+      });
+    } catch (error) {
+      context.signal.throwIfAborted();
+      progress.warning = `윤문 실패: ${errorMessage(error)}`;
+      publishProgress(true);
+    }
+
+    finalBody = normalizeDraftStructure(finalBody).bodyMd;
+    try {
+      finalBody = appendRelatedPostsToBody(finalBody, linkCandidatesForTopic(topic));
+    } catch {
+      // Internal links are optional; preserve the generated body on lookup failure.
+    }
+
+    const committed = commitDraft(conn, payload, topic, generated.draft, finalBody, generated.provenance);
+    const draftId = committed.draftId;
+    committedDraftId = draftId;
+    let draftRevision = committed.revision;
+    let finalDraft = { ...generated.draft, body_md: finalBody };
+    if (generated.provenance && dependencies.repairDraft) {
+      progress.phase = "repairing";
+      publishProgress(true);
+      const repaired = await dependencies.repairDraft({ draftId, expectedRevision: draftRevision, signal: context.signal });
+      draftRevision = repaired.resultRevision;
+      const repairedRow = conn.prepare(
+        "SELECT title, meta_description, body_md FROM drafts WHERE id = ? AND revision = ?"
+      ).get(draftId, draftRevision) as { title: string; meta_description: string; body_md: string } | undefined;
+      if (repairedRow) {
+        finalDraft = {
+          ...finalDraft,
+          title: repairedRow.title,
+          meta_description: repairedRow.meta_description,
+          body_md: repairedRow.body_md,
+        };
+        finalBody = repairedRow.body_md;
+      }
+    }
+    if (generated.provenance && dependencies.editorialReview) {
+      progress.phase = "editorial";
+      publishProgress(true);
+      const editorial = await dependencies.editorialReview({
+        draftId,
+        expectedRevision: draftRevision,
+        signal: context.signal,
+        jobId: context.job.id,
+        progress: context.progress,
+      });
+      draftRevision = editorial.resultRevision;
+      const editorialRow = conn.prepare(
+        "SELECT title, meta_description, body_md FROM drafts WHERE id = ? AND revision = ?"
+      ).get(draftId, draftRevision) as { title: string; meta_description: string; body_md: string } | undefined;
+      if (editorialRow) {
+        finalDraft = { ...finalDraft, title: editorialRow.title, meta_description: editorialRow.meta_description, body_md: editorialRow.body_md };
+        finalBody = editorialRow.body_md;
+      }
+    }
+    upsertExperimentSnapshot(conn, topic.id);
+    transitionTopicStatus(conn, topic.id, "thumbnailing");
+    recordUsage({
+      feature: "draft",
+      model: DRAFT_MODEL_ID,
+      topicId: topic.id,
+      draftId,
+      inputTokens: generated.usage.inputTokens,
+      outputTokens: generated.usage.outputTokens,
+      cacheReadTokens: generated.usage.cacheReadTokens,
+      cacheCreateTokens: generated.usage.cacheCreateTokens,
+    });
+
+    progress.phase = "thumbnailing";
+    progress.draftId = draftId;
+    publishProgress(true);
+    const slotsState: CachedSlotState[] = SLOT_DEFINITIONS.map((slot) => ({
+      key: slot.key,
+      status: "pending",
+    }));
+    try {
+      const thumbnailContext: DraftContext = {
+        title: finalDraft.title,
+        keyword: topic.keyword,
+        category: topic.category,
+        bodyFull: finalBody,
+        evidence: generated.provenance?.evidenceBundle.entries.map((entry) => entry.fact) ?? [],
+      };
+      for await (const result of dependencies.generateThumbnails(thumbnailContext, context.signal)) {
+        context.signal.throwIfAborted();
+        const candidate = result.candidate
+          ? await dependencies.persistCandidate(draftId, result.key, result.candidate)
+          : undefined;
+        context.signal.throwIfAborted();
+        const index = slotsState.findIndex((slot) => slot.key === result.key);
+        if (index >= 0) {
+          slotsState[index] = {
+            key: result.key,
+            status: result.status,
+            candidate,
+            error: result.error,
+          };
+        }
+        if (result.status === "done") progress.thumbsDone++;
+        else progress.thumbsFailed++;
+
+        // 대표 이미지는 main 슬롯만 지정한다. 삽화 슬롯(body1/body2/outro)까지
+        // selected_thumbnail_key에 쓰면 마지막에 성공한 삽화가 대표 자리를
+        // 차지하고, 발행 검증이 "unsupported thumbnail key"로 거부한다.
+        if (result.key === PRIMARY_SLOT && result.status === "done" && candidate) {
+          const previousRevision = draftRevision;
+          const selected = conn.transaction(() => {
+            const update = conn
+              .prepare(
+                `UPDATE drafts
+                 SET selected_thumbnail_key = ?, revision = revision + 1, updated_at = datetime('now')
+                 WHERE id = ? AND revision = ?`
+              )
+              .run(result.key, draftId, previousRevision);
+            if (update.changes === 1) {
+              inheritDraftContentAudit(conn, draftId, previousRevision, previousRevision + 1);
+            }
+            return update;
+          })();
+          if (selected.changes === 1) {
+            draftRevision++;
+          }
+          else progress.warning = "편집 내용이 먼저 저장되어 대표 이미지를 자동 선택하지 않았습니다.";
+        }
+        publishProgress(true);
+      }
+    } catch (error) {
+      context.signal.throwIfAborted();
+      progress.warning = `썸네일 생성 실패: ${errorMessage(error)}`;
+      publishProgress(true);
+    }
+
+    context.signal.throwIfAborted();
+    conn
+      .prepare(
+        `INSERT INTO draft_thumbnails (draft_id, payload, generated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(draft_id) DO UPDATE
+         SET payload = excluded.payload, generated_at = datetime('now')`
+      )
+      .run(draftId, JSON.stringify({ slots: slotsState, generatedAt: new Date().toISOString() }));
+    transitionTopicStatus(conn, topic.id, "review");
+    return { draftId };
+  } catch (error) {
+    recoverTopic(topic.id);
+    if (committedDraftId !== null) {
+      if (context.signal.aborted) return { draftId: committedDraftId };
+      throw new NonRetryableJobError(
+        `초안 저장 후 후속 처리에 실패했습니다: ${errorMessage(error)}`
+      );
+    }
+    throw error;
+  }
+}
+
+function commitDraft(
+  conn: ReturnType<typeof db>,
+  payload: DraftJobPayload,
+  topic: DraftTopic,
+  draft: DraftJSON,
+  bodyMd: string,
+  provenance?: GeneratedDraft["provenance"]
+): { draftId: number; revision: number } {
+  return conn.transaction(() => {
+    if (!payload.expectedDraft) {
+      const inserted = conn
+        .prepare(
+          `INSERT INTO drafts
+             (topic_id, title, body_md, tags, meta_description, tistory_category, generated_at, editorial_policy_version)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?)`
+        )
+        .run(
+          topic.id,
+          draft.title,
+          bodyMd,
+          draft.tags.join(","),
+          draft.meta_description,
+          topic.category,
+          provenance ? EDITORIAL_RUBRIC_VERSION : null
+        );
+      const result = { draftId: Number(inserted.lastInsertRowid), revision: 0 };
+      persistGenerationAudit(conn, result, draft, bodyMd, provenance);
+      return result;
+    }
+
+    conn
+      .prepare(
+        `INSERT INTO draft_versions
+           (draft_id, title, body_md, tags, meta_description, tistory_category, source, draft_revision)
+         SELECT id, title, body_md, tags, meta_description, tistory_category, 'manual', revision
+         FROM drafts WHERE id = ?`
+      )
+      .run(payload.expectedDraft.id);
+    const updated = conn
+      .prepare(
+         `UPDATE drafts
+          SET title = ?, body_md = ?, tags = ?, meta_description = ?,
+              tistory_category = ?, selected_thumbnail_key = NULL,
+              editorial_policy_version = ?,
+              generated_at = datetime('now'), updated_at = datetime('now'),
+             revision = revision + 1
+         WHERE id = ? AND revision = ?`
+      )
+      .run(
+        draft.title,
+        bodyMd,
+        draft.tags.join(","),
+        draft.meta_description,
+        topic.category,
+        provenance ? EDITORIAL_RUBRIC_VERSION : null,
+        payload.expectedDraft.id,
+        payload.expectedDraft.revision
+      );
+    if (updated.changes !== 1) {
+      throw new Error("초안 재생성 중 다른 편집 내용이 저장되어 덮어쓰기를 중단했습니다.");
+    }
+    conn.prepare("DELETE FROM draft_thumbnails WHERE draft_id = ?").run(payload.expectedDraft.id);
+    const result = {
+      draftId: payload.expectedDraft.id,
+      revision: payload.expectedDraft.revision + 1,
+    };
+    persistGenerationAudit(conn, result, draft, bodyMd, provenance);
+    return result;
+  })();
+}
+
+function persistGenerationAudit(
+  conn: ReturnType<typeof db>,
+  committed: { draftId: number; revision: number },
+  draft: DraftJSON,
+  bodyMd: string,
+  provenance?: GeneratedDraft["provenance"]
+) {
+  if (!provenance) return;
+  insertDraftContentAudit(conn, {
+    draftId: committed.draftId,
+    draftRevision: committed.revision,
+    title: draft.title,
+    metaDescription: draft.meta_description,
+    bodyMd,
+    modelId: provenance.modelId,
+    generatedAt: provenance.generatedAt,
+    evidenceBundle: provenance.evidenceBundle,
+    collectionErrors: provenance.collectionErrors,
+  });
+}
+
+function recoverTopic(topicId: number) {
+  const conn = db();
+  const row = conn.prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as
+    | { status: string }
+    | undefined;
+  if (!row || (row.status !== "drafting" && row.status !== "thumbnailing")) return;
+  const hasDraft = conn.prepare("SELECT 1 FROM drafts WHERE topic_id = ? LIMIT 1").get(topicId);
+  transitionTopicStatus(conn, topicId, hasDraft ? "review" : "queued");
+}
+
+async function generateDraftWithClaude(
+  topic: DraftTopic,
+  signal: AbortSignal,
+  onProgress: (outputChars: number) => void
+): Promise<GeneratedDraft> {
+  const generatedAt = new Date().toISOString();
+  const factSheet = await buildFactSheet(topic).catch((error) => ({
+    entries: [],
+    errors: [`fact-sheet: ${errorMessage(error)}`],
+    collectedAt: generatedAt,
+  }));
+  signal.throwIfAborted();
+  const stream = anthropic().messages.stream(
+    {
+      model: DRAFT_MODEL_ID,
+      max_tokens: MAX_TOKENS,
+      output_config: DRAFT_OUTPUT_CONFIG,
+      system: [{ type: "text", text: DRAFT_SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: buildUserPrompt(topic, formatFactSheet(factSheet)) }],
+    },
+    { signal }
+  );
+  let outputChars = 0;
+  stream.on("text", (delta: string) => {
+    outputChars += delta.length;
+    onProgress(outputChars);
+  });
+  const message = await stream.finalMessage();
+  if (message.stop_reason === "max_tokens") {
+    throw new Error(`응답이 max_tokens 한도(${MAX_TOKENS})에 걸려 잘렸습니다.`);
+  }
+  const textBlock = message.content.find((block) => block.type === "text");
+  if (!textBlock || textBlock.type !== "text") throw new Error("Claude 응답에 텍스트 블록이 없음");
+  return {
+    draft: extractDraftJSON(textBlock.text),
+    usage: {
+      inputTokens: message.usage.input_tokens,
+      outputTokens: message.usage.output_tokens,
+      cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
+      cacheCreateTokens: message.usage.cache_creation_input_tokens ?? 0,
+    },
+    provenance: {
+      evidenceBundle: factSheetEvidenceBundle(factSheet),
+      collectionErrors: factSheet.errors,
+      generatedAt,
+      modelId: DRAFT_MODEL_ID,
+    },
+  };
+}
+
+export function buildUserPrompt(topic: DraftTopic, factSheetLines: string[] = []): string {
+  return [
+    "다음 주제로 블로그 글 초안을 작성해주세요.",
+    "",
+    `**제목 후보**: ${topic.title}`,
+    `**핵심 키워드**: ${topic.keyword ?? "(없음 — 제목에서 추출)"}`,
+    `**카테고리**: ${topic.category}`,
+    `**난이도**: ${topic.difficulty === 1 ? "입문" : topic.difficulty === 2 ? "중급" : "심화"}`,
+    `**콘텐츠 정책 버전**: ${CONTENT_POLICY_VERSION}`,
+    ...factSheetLines,
+    "",
+    "시스템 프롬프트의 모든 규칙을 지켜 <title><meta><tags><body> XML 태그 형식으로만 응답하세요.",
+  ].join("\n");
+}
+
+async function persistCandidate(
+  draftId: number,
+  key: SlotKey,
+  candidate: GeneratedThumbnailCandidate
+): Promise<ThumbnailCandidate> {
+  await persistThumbnailAtomically(draftId, key, candidate.buffer, candidate.contentHash);
+  const { buffer: _buffer, ...rest } = candidate;
+  void _buffer;
+  return { ...rest, url: thumbnailUrl(draftId, key, candidate.contentHash), ext: "jpg" };
+}
+
+export function extractDraftJSON(text: string): DraftJSON {
+  const title = pickXmlTag(text, "title");
+  const meta_description = pickXmlTag(text, "meta");
+  const tagsStr = pickXmlTag(text, "tags");
+  const body_md = pickXmlTag(text, "body");
+  if (!title || !body_md) {
+    throw new Error(
+      `필수 태그 누락. title=${title ? "✓" : "✗"}, body=${body_md ? "✓" : "✗"}. raw 응답 앞부분: ${text.slice(0, 200)}`
+    );
+  }
+  return {
+    title,
+    meta_description,
+    tags: tagsStr.split(",").map((tag) => tag.trim()).filter(Boolean),
+    body_md,
+  };
+}
+
+function parsePayload(payload: unknown): DraftJobPayload {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("invalid draft job payload");
+  }
+  const value = payload as Partial<DraftJobPayload>;
+  if (!Number.isInteger(value.topicId) || Number(value.topicId) <= 0) {
+    throw new Error("invalid draft job topicId");
+  }
+  if (
+    value.expectedDraft !== null &&
+    (!value.expectedDraft ||
+      !Number.isInteger(value.expectedDraft.id) ||
+      !Number.isInteger(value.expectedDraft.revision))
+  ) {
+    throw new Error("invalid expected draft revision");
+  }
+  return value as DraftJobPayload;
+}
+
+function phaseMessage(phase: DraftProgressDetail["phase"]): string {
+  if (phase === "humanizing") return "본문 윤문 중";
+  if (phase === "repairing") return "콘텐츠 자동 수리 중";
+  if (phase === "editorial") return "독립 편집 평가 중";
+  if (phase === "thumbnailing") return "썸네일 생성 중";
+  return "초안 작성 중";
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

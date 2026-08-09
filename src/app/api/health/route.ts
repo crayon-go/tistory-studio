@@ -1,0 +1,446 @@
+import { NextResponse } from "next/server";
+import { isAuthorized as gscIsAuthorized, oauthClient } from "@/lib/gsc";
+import { google } from "googleapis";
+import { anthropic, DRAFT_MODEL_ID } from "@/lib/anthropic";
+import { isIndexingConfigured } from "@/lib/indexing";
+import fs from "node:fs";
+import path from "node:path";
+import { dataDir } from "@/lib/db";
+import { userAgentTag } from "@/lib/brand";
+import { verifyTistorySession } from "@/lib/tistory-session";
+
+export const maxDuration = 30;
+
+type Status = "ok" | "warn" | "down" | "off";
+
+interface ServiceHealth {
+  id: string;
+  label: string;
+  status: Status;
+  detail: string; // 사용자에게 보여줄 한 줄
+  latencyMs?: number;
+}
+
+interface HealthResponse {
+  fetchedAt: string;
+  services: ServiceHealth[];
+}
+
+let cachedHealth: { value: HealthResponse; expiresAt: number } | null = null;
+
+const TIMEOUT = 5000;
+
+async function timed<T>(fn: () => Promise<T>): Promise<{ ok: true; value: T; ms: number } | { ok: false; err: string; ms: number }> {
+  const start = Date.now();
+  try {
+    const value = await fn();
+    return { ok: true, value, ms: Date.now() - start };
+  } catch (e) {
+    return { ok: false, err: e instanceof Error ? e.message : String(e), ms: Date.now() - start };
+  }
+}
+
+async function checkBedrock(): Promise<ServiceHealth> {
+  const region = process.env.BEDROCK_REGION ?? process.env.AWS_REGION;
+  const apiKey = process.env.AWS_BEARER_TOKEN_BEDROCK ?? process.env.BEDROCK_API_KEY;
+  if (!apiKey) {
+    return {
+      id: "bedrock",
+      label: "AWS Bedrock",
+      status: "off",
+      detail: "Bedrock API 키 미설정 (AWS_BEARER_TOKEN_BEDROCK)",
+    };
+  }
+  if (!region) {
+    return { id: "bedrock", label: "AWS Bedrock", status: "off", detail: "AWS_REGION 미설정" };
+  }
+  // API 키 인증이라 STS가 없음 — 최소 토큰(max_tokens:1) 호출로 키·모델 접근을 직접 검증.
+  // thinking은 명시적으로 끈다. Opus 5는 기본 ON이고 max_tokens가 추론+응답을 함께 캡하므로,
+  // 1토큰으로는 추론만 하다 잘려 키 검증에 불필요한 지연·비용이 붙는다.
+  // (effort는 지정하지 않는다 — thinking을 끈 상태에서 xhigh·max는 400)
+  const result = await timed(async () => {
+    return await anthropic().messages.create(
+      {
+        model: DRAFT_MODEL_ID,
+        max_tokens: 1,
+        thinking: { type: "disabled" },
+        messages: [{ role: "user", content: "ping" }],
+      },
+      { timeout: TIMEOUT }
+    );
+  });
+  if (result.ok) {
+    return {
+      id: "bedrock",
+      label: "AWS Bedrock (API 키)",
+      status: "ok",
+      detail: `정상 (${result.ms}ms)`,
+      latencyMs: result.ms,
+    };
+  }
+  const err = result.err.toLowerCase();
+  if (
+    err.includes("401") ||
+    err.includes("403") ||
+    err.includes("unauthorized") ||
+    err.includes("forbidden") ||
+    err.includes("invalid") ||
+    err.includes("expired") ||
+    err.includes("token") ||
+    err.includes("credential")
+  ) {
+    return {
+      id: "bedrock",
+      label: "AWS Bedrock (API 키)",
+      status: "down",
+      detail: "API 키 인증 실패 — .env.local의 AWS_BEARER_TOKEN_BEDROCK 값 확인 후 dev 서버 재시작",
+      latencyMs: result.ms,
+    };
+  }
+  return {
+    id: "bedrock",
+    label: "AWS Bedrock (API 키)",
+    status: "down",
+    detail: result.err.slice(0, 120),
+    latencyMs: result.ms,
+  };
+}
+
+function checkIndexing(): ServiceHealth {
+  // 서비스 계정 키 존재 여부만 확인 (실제 API 호출은 발행 확정 시에만).
+  if (!isIndexingConfigured()) {
+    return {
+      id: "indexing",
+      label: "구글 색인 API",
+      status: "off",
+      detail: "미설정 — GOOGLE_INDEXING_KEY_FILE 지정 시 새 글 색인 자동 요청",
+    };
+  }
+  return {
+    id: "indexing",
+    label: "구글 색인 API",
+    status: "ok",
+    detail: "설정됨 — 발행 확정 시 색인 자동 요청",
+  };
+}
+
+async function checkGsc(): Promise<ServiceHealth> {
+  if (!gscIsAuthorized()) {
+    return {
+      id: "gsc",
+      label: "Search Console",
+      status: "off",
+      detail: "OAuth 미연결 — /analytics에서 연결",
+    };
+  }
+  const result = await timed(async () => {
+    const auth = oauthClient();
+    const sc = google.searchconsole({ version: "v1", auth });
+    return await Promise.race([
+      sc.sites.list(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), TIMEOUT)),
+    ]);
+  });
+  if (result.ok) {
+    return {
+      id: "gsc",
+      label: "Search Console",
+      status: "ok",
+      detail: `정상 (${result.ms}ms)`,
+      latencyMs: result.ms,
+    };
+  }
+  return {
+    id: "gsc",
+    label: "Search Console",
+    status: "down",
+    detail: result.err.slice(0, 100),
+    latencyMs: result.ms,
+  };
+}
+
+async function checkNaver(): Promise<ServiceHealth> {
+  const id = process.env.NAVER_CLIENT_ID;
+  const secret = process.env.NAVER_CLIENT_SECRET;
+  if (!id || !secret) {
+    return {
+      id: "naver",
+      label: "네이버 데이터랩",
+      status: "off",
+      detail: "API 키 미설정",
+    };
+  }
+  // 데이터랩 검색트렌드 API에 짧은 쿼리. 살아있으면 200 OK.
+  const today = new Date().toISOString().slice(0, 10);
+  const start = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
+  const result = await timed(async () => {
+    return await fetch("https://openapi.naver.com/v1/datalab/search", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Naver-Client-Id": id,
+        "X-Naver-Client-Secret": secret,
+      },
+      body: JSON.stringify({
+        startDate: start,
+        endDate: today,
+        timeUnit: "week",
+        keywordGroups: [{ groupName: "헬스체크", keywords: ["AI"] }],
+      }),
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+  });
+  if (!result.ok) {
+    return {
+      id: "naver",
+      label: "네이버 데이터랩",
+      status: "down",
+      detail: result.err.slice(0, 100),
+      latencyMs: result.ms,
+    };
+  }
+  if (!result.value.ok) {
+    return {
+      id: "naver",
+      label: "네이버 데이터랩",
+      status: "down",
+      detail: `HTTP ${result.value.status}`,
+      latencyMs: result.ms,
+    };
+  }
+  return {
+    id: "naver",
+    label: "네이버 데이터랩",
+    status: "ok",
+    detail: `정상 (${result.ms}ms)`,
+    latencyMs: result.ms,
+  };
+}
+
+async function checkGoogleTrends(): Promise<ServiceHealth> {
+  // 공식 트렌드 RSS — trends.ts의 fetchGoogleTrends와 동일 엔드포인트.
+  const result = await timed(async () => {
+    const res = await fetch("https://trends.google.com/trending/rss?geo=KR", {
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.text();
+  });
+  if (result.ok) {
+    return {
+      id: "google-trends",
+      label: "Google Trends",
+      status: "ok",
+      detail: `정상 (${result.ms}ms)`,
+      latencyMs: result.ms,
+    };
+  }
+  return {
+    id: "google-trends",
+    label: "Google Trends",
+    status: "warn",
+    detail: "트렌드 RSS 응답 없음 — 추천 시 다른 소스로 폴백",
+    latencyMs: result.ms,
+  };
+}
+
+async function checkAzureOpenAI(): Promise<ServiceHealth> {
+  const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
+  const key = process.env.AZURE_OPENAI_API_KEY;
+  const deployment = process.env.AZURE_OPENAI_DEPLOYMENT;
+  if (!endpoint || !key || !deployment) {
+    return {
+      id: "azure-openai",
+      label: "Azure OpenAI",
+      status: "off",
+      detail: "환경변수 미설정",
+    };
+  }
+  // 가벼운 헬스체크: 모델 목록 호출. v1 호환(/openai/v1)이면 /models, classic이면 /openai/models.
+  const ep = endpoint.replace(/\/$/, "");
+  const isV1 = /\/openai\/v1$/.test(ep);
+  const url = isV1
+    ? `${ep}/models`
+    : `${ep}/openai/models?api-version=2024-10-21`;
+  const result = await timed(async () => {
+    return await fetch(url, {
+      headers: { "api-key": key },
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+  });
+  if (!result.ok) {
+    return {
+      id: "azure-openai",
+      label: "Azure OpenAI",
+      status: "down",
+      detail: result.err.slice(0, 100),
+      latencyMs: result.ms,
+    };
+  }
+  if (result.value.status === 401 || result.value.status === 403) {
+    return {
+      id: "azure-openai",
+      label: "Azure OpenAI",
+      status: "down",
+      detail: `인증 실패 (${result.value.status}) — API 키 확인 필요`,
+      latencyMs: result.ms,
+    };
+  }
+  if (!result.value.ok) {
+    return {
+      id: "azure-openai",
+      label: "Azure OpenAI",
+      status: "warn",
+      detail: `HTTP ${result.value.status}`,
+      latencyMs: result.ms,
+    };
+  }
+  // 응답에서 배포한 모델이 실제로 있는지 검증 (선택 사항)
+  try {
+    const data = (await result.value.json()) as { data?: { id?: string }[] };
+    const ids = (data.data ?? []).map((m) => m.id ?? "");
+    const has = ids.some((id) => id.includes(deployment.replace(/[-_]/g, "")) || id === deployment);
+    if (!has && ids.length > 0) {
+      return {
+        id: "azure-openai",
+        label: "Azure OpenAI",
+        status: "warn",
+        detail: `연결 OK이지만 '${deployment}' 모델을 못 찾음. 배포명 확인 필요`,
+        latencyMs: result.ms,
+      };
+    }
+  } catch {
+    // JSON 파싱 실패는 무시 — 200이면 정상으로 간주
+  }
+  return {
+    id: "azure-openai",
+    label: "Azure OpenAI",
+    status: "ok",
+    detail: `정상 (${result.ms}ms) — ${deployment}`,
+    latencyMs: result.ms,
+  };
+}
+
+// 세션은 파일 존재·나이가 아니라 서버 응답으로 판정한다. 파일만 보면
+// "파일 있음 = 정상"이라 실제 만료를 못 잡고, 반대로 나이만 보면 멀쩡한 세션에
+// 재로그인을 권해 사용자가 헛수고한다(2026-07-31 실측 사고).
+async function checkTistory(): Promise<ServiceHealth> {
+  const sessionFile = path.join(dataDir(), "tistory-session.json");
+  if (!fs.existsSync(sessionFile)) {
+    return {
+      id: "tistory",
+      label: "Tistory",
+      status: "down",
+      detail: "로그인 세션 없음 — 세션 패널에서 로그인하거나 `npm run tistory:login` 실행",
+    };
+  }
+  const ageDays = Math.floor((Date.now() - fs.statSync(sessionFile).mtimeMs) / 86400_000);
+  const result = await timed(() => verifyTistorySession());
+  if (!result.ok) {
+    return {
+      id: "tistory",
+      label: "Tistory",
+      status: "warn",
+      detail: `세션 확인 실패(네트워크) — ${result.err.slice(0, 60)}`,
+      latencyMs: result.ms,
+    };
+  }
+  const check = result.value;
+  if (check.ok) {
+    return {
+      id: "tistory",
+      label: "Tistory",
+      status: "ok",
+      detail: `로그인 유효 — 관리자 접근 확인 (세션 ${ageDays}일 전 갱신)`,
+      latencyMs: result.ms,
+    };
+  }
+  if (check.reason === "unknown") {
+    return {
+      id: "tistory",
+      label: "Tistory",
+      status: "warn",
+      detail: `세션 상태 판정 실패 — ${check.detail}. 만료로 단정할 수 없어 재로그인 전 재확인 필요`,
+      latencyMs: result.ms,
+    };
+  }
+  return {
+    id: "tistory",
+    label: "Tistory",
+    status: "down",
+    detail: `세션 만료 — ${check.detail}. 세션 패널에서 재로그인 필요`,
+    latencyMs: result.ms,
+  };
+}
+
+async function checkRss(id: string, label: string, url: string): Promise<ServiceHealth> {
+  const result = await timed(async () => {
+    return await fetch(url, {
+      method: "HEAD",
+      signal: AbortSignal.timeout(TIMEOUT),
+      headers: {
+        "User-Agent":
+          `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ${userAgentTag()}`,
+      },
+    });
+  });
+  if (!result.ok) {
+    return {
+      id,
+      label,
+      status: "down",
+      detail: result.err.slice(0, 100),
+      latencyMs: result.ms,
+    };
+  }
+  if (!result.value.ok) {
+    return {
+      id,
+      label,
+      status: "warn",
+      detail: `HTTP ${result.value.status} (HEAD 미지원일 수 있음)`,
+      latencyMs: result.ms,
+    };
+  }
+  return {
+    id,
+    label,
+    status: "ok",
+    detail: `정상 (${result.ms}ms)`,
+    latencyMs: result.ms,
+  };
+}
+
+export async function GET(req: Request) {
+  const refresh = new URL(req.url).searchParams.get("refresh") === "1";
+  if (!refresh && cachedHealth && cachedHealth.expiresAt > Date.now()) {
+    return NextResponse.json(cachedHealth.value, {
+      headers: {
+        "Cache-Control": "public, max-age=60",
+      },
+    });
+  }
+
+  const services = await Promise.all([
+    checkBedrock(),
+    checkAzureOpenAI(),
+    checkGsc(),
+    Promise.resolve(checkIndexing()),
+    checkTistory(),
+    checkNaver(),
+    checkGoogleTrends(),
+    checkRss("hackernews", "Hacker News", "https://hnrss.org/frontpage"),
+    checkRss("geeknews", "GeekNews", "https://feeds.feedburner.com/geeknews-feed"),
+  ]);
+  const body: HealthResponse = {
+    fetchedAt: new Date().toISOString(),
+    services,
+  };
+  cachedHealth = { value: body, expiresAt: Date.now() + 60_000 };
+  return NextResponse.json(body, {
+    headers: {
+      // 클라이언트 캐시 1분 — 페이지 이동 잦아도 외부 호출 폭증 방지
+      "Cache-Control": "public, max-age=60",
+    },
+  });
+}

@@ -1,0 +1,440 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, beforeEach, describe, it } from "node:test";
+import type { ThumbnailCandidate, ThumbnailValidation, ThumbnailVisualBrief } from "../src/lib/thumbnails-types";
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-draft-worker-"));
+process.env.TISTORY_DATA_DIR = tmpDir;
+
+let dbMod: typeof import("../src/lib/db");
+let jobs: typeof import("../src/lib/jobs");
+let draftRoute: typeof import("../src/app/api/draft/[topicId]/route");
+let jobRoute: typeof import("../src/app/api/draft/jobs/[jobId]/route");
+let draftWorker: typeof import("../src/lib/draft-worker");
+
+const testBrief: ThumbnailVisualBrief = {
+  subject: "테스트",
+  readerPromise: "테스트 이해",
+  composition: "중앙 구도",
+  visualEvidence: [],
+  prohibited: [],
+  altText: "테스트 대표 이미지",
+};
+const testValidation: ThumbnailValidation = {
+  passed: true,
+  validatedAt: "2026-07-12T00:00:00.000Z",
+  validatorVersion: "test",
+  sha256: "a".repeat(64),
+  format: "jpeg",
+  width: 1536,
+  height: 1024,
+  orientation: 1,
+  bytes: 100000,
+  entropy: 7,
+  variance: 1000,
+  ocr: { available: false, passed: true },
+};
+const testCandidate: ThumbnailCandidate = {
+  id: "main-test",
+  source: "azure-openai-2",
+  modelTag: "test",
+  url: "/test.jpg?v=aaaaaaaa",
+  ext: "jpg",
+  contentHash: testValidation.sha256,
+  promptVersion: "test",
+  brief: testBrief,
+  altText: testBrief.altText,
+  validation: testValidation,
+};
+let draftJobs: typeof import("../src/lib/draft-jobs");
+let repairMod: typeof import("../src/lib/draft-repair");
+let editorialMod: typeof import("../src/lib/draft-editorial");
+
+before(async () => {
+  dbMod = await import("../src/lib/db");
+  jobs = await import("../src/lib/jobs");
+  draftRoute = await import("../src/app/api/draft/[topicId]/route");
+  jobRoute = await import("../src/app/api/draft/jobs/[jobId]/route");
+  draftWorker = await import("../src/lib/draft-worker");
+  draftJobs = await import("../src/lib/draft-jobs");
+  repairMod = await import("../src/lib/draft-repair");
+  editorialMod = await import("../src/lib/draft-editorial");
+});
+
+beforeEach(() => {
+  dbMod.db().exec(
+    "DELETE FROM editorial_feedback_stats; DELETE FROM editorial_repair_receipts; DELETE FROM draft_editorial_reviews; DELETE FROM usage_events; DELETE FROM content_experiments; DELETE FROM draft_thumbnails; DELETE FROM draft_versions; DELETE FROM drafts; DELETE FROM jobs; DELETE FROM topics;"
+  );
+});
+
+after(() => {
+  dbMod.closeDb();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+function insertTopic(status = "queued") {
+  const result = dbMod.db()
+    .prepare("INSERT INTO topics (title, keyword, category, status) VALUES (?, ?, ?, ?)")
+    .run("테스트 주제", "테스트", "AI", status);
+  return Number(result.lastInsertRowid);
+}
+
+function dependencies(): import("../src/lib/draft-worker").DraftWorkerDependencies {
+  return {
+    async generateDraft(_topic, signal, onProgress) {
+      signal.throwIfAborted();
+      onProgress(1200);
+      return {
+        draft: {
+          title: "생성 제목",
+          meta_description: "설명",
+          tags: ["태그"],
+          body_md: "## 본문\n\n내용",
+        },
+        usage: {
+          inputTokens: 10,
+          outputTokens: 20,
+          cacheReadTokens: 0,
+          cacheCreateTokens: 0,
+        },
+      };
+    },
+    async humanize(input) {
+      input.signal.throwIfAborted();
+      input.onProgress(input.bodyMd.length);
+      return {
+        body_md: input.bodyMd,
+        changeRate: 0,
+        rolledBack: false,
+        selfCheckPassed: true,
+        selfCheckNotes: ["통과"],
+        usage: {
+          inputTokens: 1,
+          outputTokens: 1,
+          cacheReadTokens: 0,
+          cacheCreateTokens: 0,
+        },
+      };
+    },
+    async *generateThumbnails() {
+      yield { key: "main", status: "failed", error: "test skip" };
+    },
+    async persistCandidate() {
+      throw new Error("not called");
+    },
+  };
+}
+
+describe("draft durable enqueue and APIs", () => {
+  it("atomically sets drafting and deduplicates repeated enqueue", async () => {
+    const topicId = insertTopic();
+    const first = await draftRoute.POST(
+      new Request(`http://localhost/api/draft/${topicId}`, { method: "POST" }),
+      { params: Promise.resolve({ topicId: String(topicId) }) }
+    );
+    assert.equal(first.status, 202);
+    const firstBody = await first.json() as { jobId: number; inserted: boolean };
+    assert.equal(firstBody.inserted, true);
+
+    const duplicate = await draftRoute.POST(
+      new Request(`http://localhost/api/draft/${topicId}`, { method: "POST" }),
+      { params: Promise.resolve({ topicId: String(topicId) }) }
+    );
+    assert.equal(duplicate.status, 202);
+    const duplicateBody = await duplicate.json() as { jobId: number; inserted: boolean };
+    assert.deepEqual(duplicateBody, { jobId: firstBody.jobId, inserted: false });
+    assert.equal(
+      (dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string }).status,
+      "drafting"
+    );
+    assert.equal(
+      (dbMod.db().prepare("SELECT COUNT(*) AS count FROM jobs").get() as { count: number }).count,
+      1
+    );
+  });
+
+  it("projects persisted detail and recovers a pending cancellation", async () => {
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob(
+      "draft",
+      { topicId, expectedDraft: null },
+      { idempotencyKey: `draft:${topicId}`, availableAtMs: 0 }
+    );
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 1, leaseMs: 1000 });
+    assert.ok(claim);
+    jobs.updateJobProgress(claim.id, claim.lease_token, {
+      percent: 25,
+      detail: {
+        topicId,
+        draftId: null,
+        phase: "humanizing",
+        startedAt: 1,
+        outputTokens: 1200,
+        outputChars: 1000,
+        estimatedTotal: 5000,
+        lastTokenAt: 2,
+        thumbsDone: 0,
+        thumbsFailed: 0,
+        thumbsTotal: 1,
+      },
+    });
+    const view = draftJobs.projectDraftJob(jobs.getJob(claim.id)!);
+    assert.equal(view.progress?.phase, "humanizing");
+    jobs.failJob(claim.id, claim.lease_token, "reset", { retryable: false });
+
+    dbMod.db().prepare("UPDATE topics SET status = 'queued' WHERE id = ?").run(topicId);
+    const pending = jobs.enqueueJob(
+      "draft",
+      { topicId, expectedDraft: null },
+      { idempotencyKey: `draft:${topicId}:pending` }
+    );
+    dbMod.db().prepare("UPDATE topics SET status = 'drafting' WHERE id = ?").run(topicId);
+    const cancelled = await jobRoute.DELETE(
+      new Request(`http://localhost/api/draft/jobs/${pending.job.id}`, { method: "DELETE" }),
+      { params: Promise.resolve({ jobId: String(pending.job.id) }) }
+    );
+    assert.equal(cancelled.status, 202);
+    assert.equal(jobs.getJob(pending.job.id)?.status, "cancelled");
+    assert.equal(
+      (dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string }).status,
+      "queued"
+    );
+  });
+
+  it("rejects invalid draft job paths before lookup", async () => {
+    for (const jobId of ["abc", "0", "-1", "1.5"]) {
+      const context = { params: Promise.resolve({ jobId }) };
+      const detail = await jobRoute.GET(new Request("http://localhost"), context);
+      assert.equal(detail.status, 400);
+      assert.equal((await detail.json() as { error: string }).error, "invalid_job_id");
+      const cancelled = await jobRoute.DELETE(new Request("http://localhost", { method: "DELETE" }), context);
+      assert.equal(cancelled.status, 400);
+    }
+  });
+});
+
+describe("draft worker handler", () => {
+  it("persists a draft, reports all phases, and finishes in review", async () => {
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const phases: string[] = [];
+    const handler = draftWorker.createDraftJobHandler(dependencies());
+    const result = await handler({
+      job: claim,
+      payload: { topicId, expectedDraft: null },
+      signal: new AbortController().signal,
+      heartbeat: () => true,
+      progress(value) {
+        const detail = value.detail as { phase?: string } | undefined;
+        if (detail?.phase) phases.push(detail.phase);
+        return true;
+      },
+    }) as { draftId: number };
+    assert.ok(result.draftId > 0);
+    assert.deepEqual([...new Set(phases)], ["drafting", "humanizing", "thumbnailing"]);
+    const topic = dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string };
+    assert.equal(topic.status, "review");
+    const draft = dbMod.db().prepare("SELECT title, revision FROM drafts WHERE id = ?").get(result.draftId) as {
+      title: string;
+      revision: number;
+    };
+    assert.deepEqual(draft, { title: "생성 제목", revision: 0 });
+  });
+
+  it("keeps the current-policy audit current across automatic thumbnail selection", async () => {
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const deps = dependencies();
+    const generate = deps.generateDraft;
+    deps.generateDraft = async (...args) => ({
+      ...(await generate(...args)),
+      provenance: {
+        evidenceBundle: {
+          policyVersion: "2026-07-content-safety-v1",
+          collectedAt: "2026-07-12T00:00:00.000Z",
+          entries: [],
+        },
+        collectionErrors: [],
+        generatedAt: "2026-07-12T00:00:00.000Z",
+        modelId: "test-model",
+      },
+    });
+    deps.generateThumbnails = async function* () {
+      yield {
+        key: "main",
+        status: "done" as const,
+        candidate: {
+          id: testCandidate.id,
+          source: testCandidate.source,
+          modelTag: testCandidate.modelTag,
+          buffer: Buffer.from("image"),
+          ext: "jpg" as const,
+          contentHash: testCandidate.contentHash,
+          promptVersion: testCandidate.promptVersion,
+          brief: testCandidate.brief,
+          altText: testCandidate.altText,
+          validation: testCandidate.validation,
+        },
+      };
+    };
+    deps.persistCandidate = async () => testCandidate;
+
+    const result = await draftWorker.createDraftJobHandler(deps)({
+      job: claim,
+      payload: { topicId, expectedDraft: null },
+      signal: new AbortController().signal,
+      heartbeat: () => true,
+      progress: () => true,
+    }) as { draftId: number };
+    const draft = dbMod.db().prepare("SELECT revision, selected_thumbnail_key FROM drafts WHERE id = ?")
+      .get(result.draftId) as { revision: number; selected_thumbnail_key: string };
+    assert.deepEqual(draft, { revision: 1, selected_thumbnail_key: "main" });
+    const audits = dbMod.db().prepare(
+      "SELECT draft_revision, policy_version FROM draft_content_audits WHERE draft_id = ? ORDER BY draft_revision"
+    ).all(result.draftId);
+    assert.deepEqual(audits, [
+      { draft_revision: 0, policy_version: "2026-07-content-safety-v1" },
+      { draft_revision: 1, policy_version: "2026-07-content-safety-v1" },
+    ]);
+  });
+
+  it("repairs a new draft before image generation so the image uses repaired content", async () => {
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const deps = dependencies();
+    const generate = deps.generateDraft;
+    deps.generateDraft = async (...args) => {
+      const value = await generate(...args);
+      return {
+        ...value,
+        draft: { ...value.draft, title: "응답 속도 안내", body_md: "응답은 5~10초 안에 나옵니다." },
+        provenance: {
+          evidenceBundle: { policyVersion: "2026-07-content-safety-v1", collectedAt: "2026-07-12", entries: [] },
+          collectionErrors: [], generatedAt: "2026-07-12", modelId: "test",
+        },
+      };
+    };
+    const order: string[] = [];
+    deps.repairDraft = async ({ draftId, expectedRevision, signal }) => {
+      order.push("deterministic");
+      return repairMod.repairDraft(
+        { draftId, expectedRevision, regenerateImage: false },
+        { engine: { rewrite: async ({ content }) => ({ ...content, bodyMd: "응답 속도는 실행 환경에 따라 달라집니다." }) } },
+        { signal }
+      );
+    };
+    let reviewCalls = 0;
+    deps.editorialReview = async ({ draftId, expectedRevision, signal, jobId, progress }) => {
+      order.push("editorial");
+      return editorialMod.reviewDraft({ draftId, expectedRevision }, {
+        evaluate: async () => `<evaluation>${JSON.stringify({
+          scores: { taskCompletion: 4, factualDiscipline: 4, titleAlignment: 4, nonDeveloperFit: 4, naturalness: 4, structure: 4 },
+          findings: reviewCalls++ === 0 ? [{ code: "verification_incomplete", severity: "block", detail: "확인 단계 필요" }] : [],
+          verdict: reviewCalls === 1 ? "REPAIRABLE" : "PASS",
+          confidence: 0.9,
+        })}</evaluation>`,
+        repair: async () => `<patches>${JSON.stringify([{ operation: "append_section", heading: "결과 확인", markdown: "변경 뒤 같은 작업을 다시 실행해 정상 결과가 나오는지 확인합니다." }])}</patches>`,
+      }, { signal, jobId, progress });
+    };
+    let imageTitle = "";
+    let imageBody = "";
+    deps.generateThumbnails = async function* (context) {
+      order.push("image");
+      imageTitle = context.title;
+      imageBody = context.bodyFull;
+      yield { key: "main", status: "failed" as const, error: "test skip" };
+    };
+    await draftWorker.createDraftJobHandler(deps)({
+      job: claim, payload: { topicId, expectedDraft: null }, signal: new AbortController().signal,
+      heartbeat: () => true, progress: () => true,
+    });
+    assert.equal(imageTitle, "응답 속도 안내");
+    assert.equal(imageBody.includes("5~10초"), false);
+    assert.equal(imageBody.includes("환경과 절차에 따라"), true);
+    assert.equal(imageBody.includes("결과 확인"), true);
+    assert.deepEqual(order, ["deterministic", "editorial", "image"]);
+  });
+
+  it("recovers topic state when cancelled before commit", async () => {
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(() => draftWorker.createDraftJobHandler(dependencies())({
+      job: claim,
+      payload: { topicId, expectedDraft: null },
+      signal: controller.signal,
+      heartbeat: () => true,
+      progress: () => true,
+    }));
+    assert.equal(
+      (dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string }).status,
+      "queued"
+    );
+  });
+
+  it("resumes a pre-commit job after a worker lease retry", async () => {
+    const topicId = insertTopic("queued");
+    const queued = jobs.enqueueJob(
+      "draft",
+      { topicId, expectedDraft: null },
+      { availableAtMs: 0, maxAttempts: 2 }
+    );
+    dbMod.db().prepare("UPDATE jobs SET attempts = 1 WHERE id = ?").run(queued.job.id);
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "retry", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+
+    const handler = draftWorker.createDraftJobHandler(dependencies());
+    const result = await handler({
+      job: claim,
+      payload: { topicId, expectedDraft: null },
+      signal: new AbortController().signal,
+      heartbeat: () => true,
+      progress: () => true,
+    });
+
+    assert.equal(typeof (result as { draftId: number }).draftId, "number");
+    assert.equal(
+      (dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string }).status,
+      "review"
+    );
+  });
+
+  it("does not overwrite a concurrently edited regeneration", async () => {
+    const topicId = insertTopic("drafting");
+    const inserted = dbMod.db()
+      .prepare("INSERT INTO drafts (topic_id, title, body_md, revision) VALUES (?, ?, ?, 0)")
+      .run(topicId, "기존", "기존 본문");
+    const draftId = Number(inserted.lastInsertRowid);
+    dbMod.db().prepare("UPDATE drafts SET title = '사용자 편집', revision = 1 WHERE id = ?").run(draftId);
+    const queued = jobs.enqueueJob("draft", {
+      topicId,
+      expectedDraft: { id: draftId, revision: 0 },
+    }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    await assert.rejects(() => draftWorker.createDraftJobHandler(dependencies())({
+      job: claim,
+      payload: { topicId, expectedDraft: { id: draftId, revision: 0 } },
+      signal: new AbortController().signal,
+      heartbeat: () => true,
+      progress: () => true,
+    }), /덮어쓰기를 중단/);
+    const draft = dbMod.db().prepare("SELECT title, revision FROM drafts WHERE id = ?").get(draftId);
+    assert.deepEqual(draft, { title: "사용자 편집", revision: 1 });
+    assert.equal(
+      (dbMod.db().prepare("SELECT COUNT(*) AS count FROM draft_versions").get() as { count: number }).count,
+      0
+    );
+  });
+});

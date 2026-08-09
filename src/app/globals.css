@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@plugin "@tailwindcss/typography";
 
 :root {
   --background: #ffffff;
@@ -22,5 +23,64 @@
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-geist-sans), system-ui, -apple-system, sans-serif;
+}
+
+/* 운영 도구 전반의 과도한 마이크로 텍스트 완화. */
+.text-\[8px\],
+.text-\[9px\],
+.text-\[10px\] {
+  font-size: 0.75rem !important;
+  line-height: 1rem !important;
+}
+
+.text-\[11px\] {
+  font-size: 0.8125rem !important;
+  line-height: 1.125rem !important;
+}
+
+@media (max-width: 768px) {
+  .overflow-hidden:has(> table) {
+    overflow-x: auto !important;
+  }
+
+  .overflow-hidden:has(> table) > table {
+    min-width: 720px;
+  }
+}
+
+/* prose 안의 코드 블록 가독성 — typography 기본값이 어두운 테마에서 잘 안 보임 */
+.prose pre {
+  background-color: #1e1e1e;
+  color: #f4f4f5;
+  border: 1px solid #27272a;
+}
+.prose pre code {
+  color: inherit;
+  background: transparent;
+  font-weight: 400;
+}
+/* 인라인 코드 (`backticks`) */
+.prose :not(pre) > code {
+  background-color: #f4f4f5;
+  color: #be185d;
+  padding: 0.125rem 0.375rem;
+  border-radius: 0.25rem;
+  font-weight: 500;
+}
+.prose :not(pre) > code::before,
+.prose :not(pre) > code::after {
+  content: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .prose pre {
+    background-color: #09090b;
+    color: #fafafa;
+    border-color: #3f3f46;
+  }
+  .prose :not(pre) > code {
+    background-color: #27272a;
+    color: #f9a8d4;
+  }
 }

@@ -1,0 +1,422 @@
+import { CATEGORY_OPTIONS } from "./categories";
+import {
+  analyzeTopicSimilarity,
+  semanticTopicIdentity,
+  type TopicIdentity,
+} from "./topic-dedupe";
+import type { TopicOpportunity } from "./topic-strategy";
+
+export const FRESHNESS_CLASSES = [
+  "breaking",
+  "event",
+  "versioned",
+  "seasonal",
+  "evergreen",
+] as const;
+
+export type FreshnessClass = (typeof FRESHNESS_CLASSES)[number];
+
+export interface TopicSuggestionContract extends TopicIdentity {
+  category: string;
+  difficulty: 1 | 2 | 3;
+  rationale?: string;
+  opportunityId: string;
+  novelReason: string | null;
+  readerProblem: string;
+  searchIntent: string;
+  whyNow: string;
+  freshnessClass: FreshnessClass;
+  expiresAt: string | null;
+  evidenceRequired: string;
+  semanticIdentity?: string;
+  cannibalizationWarning?: string | null;
+}
+
+export interface TopicSuggestionRepairResult {
+  items: TopicSuggestionContract[];
+  rejected: number;
+}
+
+const CATEGORY_WEIGHTS: Record<(typeof CATEGORY_OPTIONS)[number], number> = {
+  "AI & LLM/Claude · Anthropic": 13,
+  "AI & LLM/ChatGPT · OpenAI": 13,
+  "AI & LLM/프롬프트 엔지니어링": 10,
+  "AI & LLM/AI 도구 리뷰": 16,
+  "AI & LLM/AI 활용 사례": 20,
+  "개발 & 기술/개발 환경": 8,
+  "개발 & 기술/DevOps · 인프라": 3,
+  "개발 & 기술/데이터베이스": 3,
+  "개발 & 기술/컴퓨터 비전": 3,
+  "개발 & 기술/로보틱스": 2,
+  "개발 & 기술/기타 언어": 2,
+  "IT 트렌드 & 뉴스/기술 뉴스": 5,
+  "IT 트렌드 & 뉴스/컨퍼런스 · 행사": 2,
+};
+
+const YMYL_PATTERNS = [
+  /(?:건강검진|혈압|혈당|콜레스테롤|간수치|증상|질환|약|복용).*(?:해석|진단|치료|처방|추천)/i,
+  /(?:진단|치료|처방).*(?:AI|챗봇|프롬프트)/i,
+  /(?:절세|세금\s*(?:계산|상담)|종합부동산세|양도소득세|상속세).*(?:시뮬레이션|추천|방법|상담)/i,
+  /(?:법률|소송|계약서).*(?:조언|상담|대응|작성|판단)/i,
+  /(?:주식|종목|코인|가상자산|ETF).*(?:추천|선택|매수|매도|투자)/i,
+  /(?:주가|코인|가상자산|부동산|환율|시세).*(?:예측|전망)/i,
+];
+
+const UNSUPPORTED_PROMISE_RE =
+  /(?:직접\s*(?:써|해|만들|비교)|실측|측정해봤|넣어봤|사용해봤|테스트해봤|성공한|합격한|수익\s*\d|\d+%\s*(?:절감|향상|상승))/i;
+const CLICKBAIT_RE = /(?:완벽|무조건|최강|충격|미쳤|대박)/i;
+const SEARCH_INTENTS = new Set(["troubleshoot", "howto", "compare", "pricing", "explain", "timely"]);
+
+export function opportunityId(opportunity: Pick<TopicOpportunity, "seed" | "type">): string {
+  const input = `${opportunity.type}:${normalize(opportunity.seed)}`;
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `opp_${(hash >>> 0).toString(36)}`;
+}
+
+export function buildCategoryAllocation(
+  requestedCategory: string | null,
+  perCategory: number
+): Map<string, number> {
+  if (requestedCategory) return new Map([[requestedCategory, perCategory]]);
+  const total = CATEGORY_OPTIONS.length * perCategory;
+  const weightTotal = Object.values(CATEGORY_WEIGHTS).reduce((sum, value) => sum + value, 0);
+  const rows = CATEGORY_OPTIONS.map((category, index) => {
+    const exact = (total * CATEGORY_WEIGHTS[category]) / weightTotal;
+    return { category, index, count: Math.floor(exact), remainder: exact - Math.floor(exact) };
+  });
+  let remaining = total - rows.reduce((sum, row) => sum + row.count, 0);
+  for (const row of [...rows].sort((a, b) => b.remainder - a.remainder || a.index - b.index)) {
+    if (remaining-- <= 0) break;
+    row.count++;
+  }
+  return new Map(rows.filter((row) => row.count > 0).map((row) => [row.category, row.count]));
+}
+
+const REJECTION_LABELS: Record<string, string> = {
+  unknown_category: "카테고리 불일치",
+  novel_missing_reason: "novel 근거 누락",
+  unknown_opportunity: "미확인 opportunity_id",
+  missing_fields: "필수 필드 누락",
+  invalid_search_intent: "search_intent 값 오류",
+  missing_evidence: "evidence_required 누락",
+  invalid_freshness_class: "freshness_class 값 오류",
+  expired_or_missing_expiry: "expires_at 누락/만료",
+  ymyl_blocked: "YMYL 차단",
+  unsupported_promise_or_clickbait: "과장/미검증 표현",
+  title_length: "제목 길이 위반(18~55자)",
+  duplicate_vs_existing: "기존 글과 중복",
+  category_target_full: "카테고리 목표 소진",
+  novel_cap: "novel 비중 초과(20%)",
+  dash_cap: "대시(—) 제목 비중 초과(35%)",
+  numeric_hook_cap: "숫자 훅 비중 초과(20%)",
+  title_form_cap: "제목 형태 편중(40% 초과)",
+  entity_cap: "같은 도구·서비스 편중(35% 초과)",
+  duplicate_vs_selected: "선택된 항목과 중복",
+};
+
+// 제목 형태 — 검색결과 목록에서 같은 골격이 줄줄이 뜨면 기계 티가 나고 클릭률이
+// 떨어진다. 실측(최근 60건): 콜론형 60% + 쉼표형 35% = 95%가 두 형태에 몰려 있었다.
+// 원인의 절반은 코드였다 — 옛 rewriteDashTitle이 대시 초과분을 전부 콜론으로
+// 바꿔 편중을 스스로 만들었다. 지금은 가장 적게 쓴 형태로 돌려보낸다.
+const TITLE_FORMS = ["dash", "colon", "comma", "question", "plain"] as const;
+type TitleForm = (typeof TITLE_FORMS)[number];
+
+function titleForm(title: string): TitleForm {
+  if (/[—–]/.test(title)) return "dash";
+  if (title.includes(":")) return "colon";
+  if (title.includes(",")) return "comma";
+  if (/[?？]\s*$|을까|는가$|나요$/.test(title.trim())) return "question";
+  return "plain";
+}
+
+// 제목을 구분자 기준 두 토막으로 나눈다. 나뉘지 않으면 형태 변환이 불가능하다.
+function splitTitle(title: string): [string, string] | null {
+  const match = title.match(/^(.+?)\s*(?:[—–]|:|,)\s*(.+)$/);
+  if (!match) return null;
+  const [, head, tail] = match;
+  return head.trim() && tail.trim() ? [head.trim(), tail.trim()] : null;
+}
+
+// 실측 최하위 제목 형태 — 끝을 "정리/총정리/완전정리/가이드/알아보기"로 닫는 제목이다.
+// 중위 CTR 2.8%(n=30)로 전 유형 최하위: "NeurIPS 2026 … 정리" 2.8%,
+// "ChatGPT 로그인 안 될 때 원인별 해결법 총정리" 3.0%, "ChatGPT API 가격 완전정리" 3.8%.
+// 같은 증상형인데 "Claude Code Permission denied 오류 해결법"은 15.0%였다 — 꼬리말이 갈랐다.
+// "정보를 모아놨다"는 약속은 공식 페이지·대형 사이트에 밀린다. 프롬프트에서도 금지하지만
+// 모델이 습관적으로 붙이므로 여기서 잘라낸다. 의미는 그대로고 약속만 사라진다.
+const FILLER_TAIL_RE = /[\s,:·—–-]*(?:완전정리|총정리|정리|가이드|알아보기)\s*$/;
+
+function trimFillerTail(suggestion: TopicSuggestionContract): TopicSuggestionContract {
+  const trimmed = suggestion.title.replace(FILLER_TAIL_RE, "").trim();
+  if (trimmed === suggestion.title.trim()) return suggestion;
+  // 잘라서 너무 짧아지면 원문을 지킨다 — 길이 검증에서 통째로 탈락하는 게 더 나쁘다.
+  if (trimmed.length < 18) return suggestion;
+  return { ...suggestion, title: trimmed };
+}
+
+function toTitleForm(title: string, form: TitleForm): string | null {
+  const parts = splitTitle(title);
+  if (!parts) return null;
+  const [head, tail] = parts;
+  if (form === "dash") return `${head} — ${tail}`;
+  if (form === "colon") return `${head}: ${tail}`;
+  if (form === "comma") return `${head}, ${tail}`;
+  // 질문형·평서문형은 뒷토막의 서술을 바꿔야 해서 기계적 변환이 안 된다.
+  return null;
+}
+
+export function repairTopicSuggestions(input: {
+  suggestions: TopicSuggestionContract[];
+  opportunities: TopicOpportunity[];
+  categoryTargets: Map<string, number>;
+  existing: TopicIdentity[];
+  now?: Date;
+}): TopicSuggestionRepairResult {
+  const now = input.now ?? new Date();
+  const expectedTotal = [...input.categoryTargets.values()].reduce((sum, count) => sum + count, 0);
+  const knownIds = new Set(input.opportunities.map(opportunityId));
+  const rejectionCounts = new Map<string, number>();
+  const countRejection = (reason: string) => rejectionCounts.set(reason, (rejectionCounts.get(reason) ?? 0) + 1);
+
+  const valid = input.suggestions
+    // 꼬리말("…총정리")은 검증 전에 떼어낸다 — 떼고 나서 길이·중복을 판정해야 한다.
+    .map((suggestion, index) => ({ suggestion: trimFillerTail(suggestion), index }))
+    .filter(({ suggestion }) => {
+      const reason = validateSuggestion(suggestion, knownIds, input.categoryTargets, now);
+      if (reason) countRejection(reason);
+      return !reason;
+    })
+    .filter(({ suggestion }) => {
+      const duplicate = isHardDuplicate(suggestion, input.existing);
+      if (duplicate) countRejection("duplicate_vs_existing");
+      return !duplicate;
+    })
+    .sort((a, b) => titlePreference(a.suggestion.title) - titlePreference(b.suggestion.title) || a.index - b.index);
+
+  const maxNovel = Math.floor(expectedTotal * 0.2);
+  const maxDash = Math.floor(expectedTotal * 0.35);
+  const maxNumericHook = Math.floor(expectedTotal * 0.2);
+  // 한 형태가 배치의 40%를 넘지 못하게 한다 (배치가 작으면 최소 2개는 허용).
+  const maxPerForm = Math.max(2, Math.ceil(expectedTotal * 0.4));
+  // 같은 도구·서비스(entity)가 배치의 35%를 넘지 못하게 한다.
+  // 한 주제에 몰리면 서로 검색결과를 잡아먹고, 그 주제가 무너질 때 유입 전체가 흔들린다.
+  // 실측: 스파이크 글 1편이 8주 클릭의 40%를 차지해 그 글 하락이 전체 하락처럼 보였다.
+  // 프롬프트는 30% 이하를 요구하고 코드는 35%에서 자른다 — 살짝 넘는 건 허용하되 폭주는 막는다.
+  // 단일 카테고리 요청("Claude · Anthropic만 5개")은 애초에 한 entity가 정상이라 적용하지 않는다.
+  const maxPerEntity =
+    input.categoryTargets.size > 1 ? Math.max(2, Math.ceil(expectedTotal * 0.35)) : Infinity;
+  const selected: TopicSuggestionContract[] = [];
+  const usedIndices = new Set<number>();
+  const numericCounts = new Map<string, number>();
+  const formCounts = new Map<TitleForm, number>();
+  const entityCounts = new Map<string, number>();
+  let novelCount = 0;
+  let dashCount = 0;
+
+  // 1차: 다양성 캡(novel/대시/숫자훅/제목형태)을 지키며 채운다.
+  for (const [category, target] of input.categoryTargets) {
+    const candidates = valid.filter(({ suggestion }) => suggestion.category === category);
+    for (const { suggestion: original, index } of candidates) {
+      if (selected.filter((item) => item.category === category).length >= target) {
+        countRejection("category_target_full");
+        continue;
+      }
+      const novel = original.opportunityId === "novel";
+      if (novel && novelCount >= maxNovel) {
+        countRejection("novel_cap");
+        continue;
+      }
+
+      // 형태 캡을 넘으면 버리지 않고 **가장 적게 쓴 형태**로 재작성해 후보를 살린다.
+      // 대시 캡도 같은 경로로 처리한다 — 이전처럼 콜론으로만 몰아주지 않는다.
+      let suggestion = original;
+      let form = titleForm(suggestion.title);
+      const overCap = (candidate: TitleForm) =>
+        (formCounts.get(candidate) ?? 0) >= maxPerForm ||
+        (candidate === "dash" && dashCount >= maxDash);
+      if (overCap(form)) {
+        const leastUsed = TITLE_FORMS
+          .filter((candidate) => !overCap(candidate))
+          .sort((a, b) => (formCounts.get(a) ?? 0) - (formCounts.get(b) ?? 0));
+        for (const candidate of leastUsed) {
+          const rewritten = toTitleForm(suggestion.title, candidate);
+          if (rewritten && rewritten.length >= 18 && rewritten.length <= 55) {
+            suggestion = { ...suggestion, title: rewritten };
+            form = candidate;
+            break;
+          }
+        }
+      }
+
+      const numericHook = extractNumericHook(suggestion.title);
+      if (form === "dash" && dashCount >= maxDash) {
+        countRejection("dash_cap");
+        continue;
+      }
+      if ((formCounts.get(form) ?? 0) >= maxPerForm) {
+        countRejection("title_form_cap");
+        continue;
+      }
+      if (numericHook && (numericCounts.get(numericHook) ?? 0) >= maxNumericHook) {
+        countRejection("numeric_hook_cap");
+        continue;
+      }
+      const identity = semanticTopicIdentity(suggestion);
+      if (identity.entity && (entityCounts.get(identity.entity) ?? 0) >= maxPerEntity) {
+        countRejection("entity_cap");
+        continue;
+      }
+      if (isHardDuplicate(suggestion, [...input.existing, ...selected])) {
+        countRejection("duplicate_vs_selected");
+        continue;
+      }
+
+      const similarity = strongestSimilarity(suggestion, input.existing);
+      selected.push({
+        ...suggestion,
+        semanticIdentity: identity.key,
+        cannibalizationWarning: similarity?.warning ?? null,
+      });
+      usedIndices.add(index);
+      if (novel) novelCount++;
+      if (form === "dash") dashCount++;
+      formCounts.set(form, (formCounts.get(form) ?? 0) + 1);
+      if (identity.entity) entityCounts.set(identity.entity, (entityCounts.get(identity.entity) ?? 0) + 1);
+      if (numericHook) numericCounts.set(numericHook, (numericCounts.get(numericHook) ?? 0) + 1);
+    }
+  }
+
+  // 2차: 다양성 캡 때문에 카테고리 목표를 못 채운 경우, 안전·중복 검증은 유지한 채
+  // 캡을 넘겨서라도 나머지 안전한 후보로 목표를 채운다. 캡은 "선호"일 뿐 발행 자체를
+  // 막을 만한 필수 조건이 아니므로, 후보 데이터가 부족한 니치 카테고리에서 전체 배치가
+  // 통째로 실패하는 것을 막는다.
+  for (const [category, target] of input.categoryTargets) {
+    const candidates = valid.filter(({ suggestion }) => suggestion.category === category);
+    for (const { suggestion: original, index } of candidates) {
+      if (selected.filter((item) => item.category === category).length >= target) break;
+      if (usedIndices.has(index)) continue;
+
+      // 캡을 넘겨서라도 채우는 단계지만, 형태만은 가장 적게 쓴 쪽으로 돌려
+      // 목록의 골격 편중을 줄인다.
+      let suggestion = original;
+      const leastUsed = [...TITLE_FORMS].sort(
+        (a, b) => (formCounts.get(a) ?? 0) - (formCounts.get(b) ?? 0)
+      )[0];
+      if (titleForm(suggestion.title) !== leastUsed) {
+        const rewritten = toTitleForm(suggestion.title, leastUsed);
+        if (rewritten && rewritten.length >= 18 && rewritten.length <= 55) {
+          suggestion = { ...suggestion, title: rewritten };
+        }
+      }
+      formCounts.set(titleForm(suggestion.title), (formCounts.get(titleForm(suggestion.title)) ?? 0) + 1);
+      if (isHardDuplicate(suggestion, [...input.existing, ...selected])) {
+        countRejection("duplicate_vs_selected");
+        continue;
+      }
+
+      const similarity = strongestSimilarity(suggestion, input.existing);
+      selected.push({
+        ...suggestion,
+        semanticIdentity: semanticTopicIdentity(suggestion).key,
+        cannibalizationWarning: similarity?.warning ?? null,
+      });
+      usedIndices.add(index);
+    }
+  }
+
+  if (selected.length !== expectedTotal) {
+    const breakdown = [...rejectionCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([reason, count]) => `${REJECTION_LABELS[reason] ?? reason} ${count}건`)
+      .join(", ");
+    throw new Error(
+      `추천 계약 불충족: ${expectedTotal}개 필요, 안전·중복·다양성 검증 후 ${selected.length}개` +
+        (breakdown ? ` [탈락 원인: ${breakdown}]` : "")
+    );
+  }
+  return { items: selected, rejected: input.suggestions.length - selected.length };
+}
+
+export function isTopicExpired(expiresAt: string | null | undefined, now = new Date()): boolean {
+  if (!expiresAt) return false;
+  const timestamp = Date.parse(expiresAt);
+  return Number.isFinite(timestamp) && timestamp <= now.getTime();
+}
+
+export function topicFreshnessPenalty(
+  expiresAt: string | null | undefined,
+  nowMs = Date.now()
+): number {
+  if (!expiresAt) return 0;
+  const expiresMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expiresMs)) return 0;
+  const daysRemaining = (expiresMs - nowMs) / 86_400_000;
+  if (daysRemaining <= 0) return -1000;
+  if (daysRemaining <= 2) return -20;
+  if (daysRemaining <= 7) return -10;
+  return 0;
+}
+
+export function isYmyTopic(value: string): boolean {
+  return YMYL_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+function validateSuggestion(
+  suggestion: TopicSuggestionContract,
+  knownIds: Set<string>,
+  categoryTargets: Map<string, number>,
+  now: Date
+): string | null {
+  if (!categoryTargets.has(suggestion.category)) return "unknown_category";
+  if (suggestion.opportunityId === "novel") {
+    if (!suggestion.novelReason?.trim()) return "novel_missing_reason";
+  } else if (!knownIds.has(suggestion.opportunityId)) {
+    return "unknown_opportunity";
+  }
+  if (!suggestion.readerProblem.trim() || !suggestion.searchIntent.trim() || !suggestion.whyNow.trim()) {
+    return "missing_fields";
+  }
+  if (!SEARCH_INTENTS.has(suggestion.searchIntent)) return "invalid_search_intent";
+  if (!suggestion.evidenceRequired.trim()) return "missing_evidence";
+  if (!(FRESHNESS_CLASSES as readonly string[]).includes(suggestion.freshnessClass)) return "invalid_freshness_class";
+  if (suggestion.freshnessClass !== "evergreen") {
+    if (!suggestion.expiresAt || isTopicExpired(suggestion.expiresAt, now)) return "expired_or_missing_expiry";
+  }
+  const combined = `${suggestion.title} ${suggestion.keyword ?? ""} ${suggestion.readerProblem}`;
+  if (isYmyTopic(combined)) return "ymyl_blocked";
+  if (UNSUPPORTED_PROMISE_RE.test(suggestion.title) || CLICKBAIT_RE.test(suggestion.title)) {
+    return "unsupported_promise_or_clickbait";
+  }
+  if (suggestion.title.trim().length < 18 || suggestion.title.trim().length > 55) return "title_length";
+  return null;
+}
+
+function titlePreference(title: string): number {
+  let penalty = title.length >= 26 && title.length <= 42 ? 0 : 4;
+  if (titleForm(title) === "dash") penalty += 2;
+  if (extractNumericHook(title)) penalty += 1;
+  return penalty;
+}
+
+function extractNumericHook(title: string): string | null {
+  const match = title.match(/\b\d+(?:분|가지|개|단계|선|년|%)?/);
+  return match?.[0].toLowerCase() ?? null;
+}
+
+function isHardDuplicate(candidate: TopicIdentity, existing: TopicIdentity[]): boolean {
+  return existing.some((item) => analyzeTopicSimilarity(candidate, item).duplicate);
+}
+
+function strongestSimilarity(candidate: TopicIdentity, existing: TopicIdentity[]) {
+  return existing
+    .map((item) => analyzeTopicSimilarity(candidate, item))
+    .filter((result) => result.warning)
+    .sort((a, b) => b.score - a.score)[0];
+}
+
+function normalize(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/[^0-9a-z가-힣]+/g, "");
+}
