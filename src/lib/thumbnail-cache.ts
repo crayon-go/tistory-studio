@@ -4,9 +4,11 @@ import { parseEvidenceBundle } from "./content-policy";
 import { inheritDraftContentAudit } from "./content-audit-store";
 import { validateThumbnailBuffer } from "./thumbnail-quality";
 import { buildVisualBrief, THUMBNAIL_PROMPT_VERSION } from "./thumbnails";
+import { extractArticleSections, getBodyImageSectionIndexes, type BodyImageSlot } from "./article-layout";
 import { thumbnailFilePath, thumbnailRootDir, thumbnailUrl } from "./thumbnail-storage";
 import {
   BODY_SLOT_ORDER,
+  SLOT_DEFAULTS,
   type SlotState,
   type ThumbnailCandidate,
   type ThumbSource,
@@ -15,6 +17,18 @@ import {
 interface CachedPayload {
   slots: SlotState[];
   generatedAt: string;
+}
+
+// 생성 상태만 정규화한다. 섹션 배치 가능 여부는 현재 본문으로 별도 판단한다.
+export function normalizeThumbnailSlots(slots: SlotState[]): SlotState[] {
+  return SLOT_DEFAULTS.map((defaults) => {
+    const slot = slots.find((item) => item.key === defaults.key);
+    if (!slot) return { key: defaults.key, status: "failed", error: "아직 생성하지 않았습니다." };
+    if (slot.status === "pending") {
+      return { key: slot.key, status: "failed", error: "생성이 완료되지 않았습니다. 다시 생성해 주세요." };
+    }
+    return slot;
+  });
 }
 
 export interface ValidatedThumbnailSelection {
@@ -132,15 +146,18 @@ export async function verifyThumbnailSnapshot(
 export async function collectBodyImages(
   conn: Database.Database,
   draftId: number
-): Promise<{ path: string; alt: string; hash: string }[]> {
+): Promise<{ path: string; alt: string; hash: string; slot: BodyImageSlot }[]> {
   const row = conn
-    .prepare("SELECT payload FROM draft_thumbnails WHERE draft_id = ?")
-    .get(draftId) as { payload: string | null } | undefined;
+    .prepare(`SELECT dt.payload, d.body_md FROM drafts d
+      JOIN draft_thumbnails dt ON dt.draft_id = d.id WHERE d.id = ?`)
+    .get(draftId) as { payload: string | null; body_md: string | null } | undefined;
   const payload = parsePayload(row?.payload ?? null);
   if (!payload) return [];
 
-  const images: { path: string; alt: string; hash: string }[] = [];
+  const indexes = getBodyImageSectionIndexes(extractArticleSections(row?.body_md ?? "").length);
+  const images: { path: string; alt: string; hash: string; slot: BodyImageSlot }[] = [];
   for (const key of BODY_SLOT_ORDER) {
+    if (key === "main" || indexes[key] === null) continue;
     const slot = payload.slots.find((item) => item.key === key);
     if (slot?.status !== "done" || !slot.candidate?.altText?.trim()) continue;
     const filePath = thumbnailFilePath(draftId, key);
@@ -152,8 +169,8 @@ export async function collectBodyImages(
     }
     try {
       const validation = await validateThumbnailBuffer(buffer, { ocr: false });
-      // 계획 시점 해시와 어긋나면 이후 verify가 실패하므로 실제 해시를 싣는다.
-      images.push({ path: filePath, alt: slot.candidate.altText, hash: validation.sha256 });
+      if (slot.candidate.contentHash && slot.candidate.contentHash !== validation.sha256) continue;
+      images.push({ path: filePath, alt: slot.candidate.altText, hash: validation.sha256, slot: key });
     } catch {
       continue; // 검증 실패 — 대표 이미지만으로 발행한다.
     }
@@ -229,7 +246,12 @@ function parsePayload(value: string | null): CachedPayload | null {
 }
 
 function validSource(value: unknown): value is ThumbSource {
-  return value === "azure-openai-1.5" || value === "azure-openai-2" || value === "legacy";
+  return (
+    value === "azure-openai-1.5" ||
+    value === "azure-openai-2" ||
+    value === "azure-openai-2.5" ||
+    value === "legacy"
+  );
 }
 
 function invalid(error: string): ValidatedThumbnailSelection {

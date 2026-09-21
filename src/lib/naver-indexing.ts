@@ -1,15 +1,13 @@
 // 네이버 색인 자동 요청 — IndexNow 프로토콜 (searchadvisor.naver.com/indexnow).
 //
-// 배경(감사 실측): 네이버 웹문서 색인률이 38%(41/109)에 그치는데, 발행 후 색인 요청은
-// 구글(Indexing API)만 자동화돼 있었다. 네이버는 IndexNow를 공식 지원하므로 이를 쓴다.
+// 네이버의 IndexNow 연동은 Google 검색 등록과 별도로 동작한다.
 //
 // 준비 절차(1회, docs/manual-blog-setup.md 참조):
 //   1) 임의의 영숫자 키(8~128자) 생성 → .env.local 에 NAVER_INDEXNOW_KEY=... 저장
-//   2) 같은 내용의 텍스트 파일 `{key}.txt`를 티스토리 스킨 파일업로드로 올림
-//      → https://{블로그}/images/{key}.txt 로 서빙됨 (키 소유 증명)
+//   2) 키 파일을 블로그와 같은 호스트에서 접근 가능하게 제공 (CDN 업로드만으로는 불충분)
 //   3) NAVER_INDEXNOW_KEY_LOCATION 에 그 URL 지정
 //
-// 구글 indexing.ts와 동일한 원칙: 실패해도 발행 흐름을 절대 막지 않는다 (완전 fail-safe).
+// 실패해도 발행 흐름을 막지 않으며, 접수 성공을 색인 완료로 간주하지 않는다.
 
 const INDEXNOW_ENDPOINT = "https://searchadvisor.naver.com/indexnow";
 const TIMEOUT = 8000;

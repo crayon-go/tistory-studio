@@ -1,20 +1,23 @@
 import Database from "better-sqlite3";
-import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
+import { assertTestDataDir } from "./test-data-guard";
+import { runtimeJoin, runtimeResolve } from "./runtime-path";
 
 // DB는 프로젝트 트리 밖에 둔다. WAL 파일이 트랜잭션마다 갱신되면
 // Next dev의 file watcher가 무한 리컴파일 루프에 빠져 CPU/메모리가 폭주함.
 const DB_DIR = process.env.TISTORY_DATA_DIR
-  ? path.resolve(process.env.TISTORY_DATA_DIR)
-  : path.join(os.homedir(), ".tistory-studio");
-const DB_PATH = path.join(DB_DIR, "studio.db");
+  ? runtimeResolve(process.env.TISTORY_DATA_DIR)
+  : runtimeJoin(os.homedir(), ".tistory-studio");
+const DB_PATH = runtimeJoin(DB_DIR, "studio.db");
 
+assertTestDataDir(DB_DIR);
 if (!fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR, { recursive: true });
 
 let _db: Database.Database | null = null;
 
 export function db(): Database.Database {
+  assertTestDataDir(DB_DIR);
   if (_db) return _db;
   _db = new Database(DB_PATH);
   _db.pragma("journal_mode = WAL");
@@ -24,10 +27,12 @@ export function db(): Database.Database {
 }
 
 export function dataDir(): string {
+  assertTestDataDir(DB_DIR);
   return DB_DIR;
 }
 
 export function dbPath(): string {
+  assertTestDataDir(DB_DIR);
   return DB_PATH;
 }
 
@@ -313,6 +318,7 @@ export function migrateDatabase(d: Database.Database) {
   runEditorialReviewMigration(d);
   runDraftHandoffMigration(d);
   runItemClearedMigration(d);
+  runHarvestExperimentMigration(d);
 }
 
 const STAGE2_MIGRATION_ID = "001_stage2_content_integrity";
@@ -808,6 +814,46 @@ function runItemClearedMigration(d: Database.Database) {
   })();
 }
 
+const HARVEST_MIGRATION_ID = "012_harvest_experiment";
+
+// 수확 실험(2주) 계측용 테이블.
+// 애드센스 수익은 API 연동이 없어 사람이 하루 한 줄씩 적는다(콘솔에서 숫자만 보고 입력).
+// 클릭은 GSC에서 채워 넣으므로, 한 행이 '그날의 수익 ÷ 그날의 방문' = 세션당 가치를 만든다.
+// 실험의 판정 기준은 총수익이 아니라 세션당 가치다 — 발행을 멈춰 트래픽이 흔들려도
+// 수익모델 교체의 효과만 분리해서 볼 수 있어야 하기 때문.
+function runHarvestExperimentMigration(d: Database.Database) {
+  const applied = d
+    .prepare("SELECT 1 FROM schema_migrations WHERE id = ?")
+    .get(HARVEST_MIGRATION_ID);
+  if (applied) return;
+
+  d.transaction(() => {
+    d.exec(`
+      CREATE TABLE IF NOT EXISTS harvest_revenue (
+        date TEXT PRIMARY KEY,
+        adsense_usd REAL NOT NULL DEFAULT 0,
+        affiliate_krw REAL NOT NULL DEFAULT 0,
+        clicks INTEGER,
+        note TEXT,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+      -- 소급 수익화를 적용한 글. 본문 HTML만 봐도 멱등 판정은 되지만,
+      -- '346개 중 어디까지 손댔나'를 매번 라이브 조회 없이 보려면 기록이 필요하다.
+      CREATE TABLE IF NOT EXISTS harvest_monetized (
+        page TEXT PRIMARY KEY,
+        post_id TEXT,
+        ads_inserted INTEGER NOT NULL DEFAULT 0,
+        cta_inserted INTEGER NOT NULL DEFAULT 0,
+        detail TEXT,
+        applied_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    d.prepare(
+      "INSERT INTO schema_migrations (id, applied_at) VALUES (?, datetime('now'))"
+    ).run(HARVEST_MIGRATION_ID);
+  })();
+}
+
 function addColumnIfMissing(
   d: Database.Database,
   table: string,
@@ -896,6 +942,15 @@ export function getAdsenseConfig(): { clientId: string; slotId: string } | null 
   const slotId = getSetting(ADSENSE_IN_ARTICLE_SLOT_KEY);
   if (!clientId || !slotId) return null;
   return { clientId, slotId };
+}
+
+// 수확 모드 — 켜면 '돈 쓰는 작업'(주제 추천·초안 생성·발행)이 API 레이어에서 막힌다.
+// 2주 실험의 전제가 "새 글을 만들지 않는다"이고, 초안 생성 1건이 곧 API 비용이라
+// 의지에 맡기지 않고 스위치로 잠근다. 리라이트·제휴/광고 삽입은 값이 거의 없어 허용.
+export const HARVEST_MODE_KEY = "harvest_mode";
+
+export function getHarvestMode(): boolean {
+  return getSetting(HARVEST_MODE_KEY) === "1";
 }
 
 export interface Topic {

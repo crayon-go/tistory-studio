@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -24,44 +24,48 @@ export function HealthIndicator() {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
 
   async function load() {
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
     setLoading(true);
+    setError(null);
     try {
-      const res = await fetch("/api/health");
+      const res = await fetch("/api/health", { signal: controller.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { services: ServiceHealth[]; fetchedAt: string };
+      if (!Array.isArray(data.services) || data.services.length === 0) throw new Error("서비스 상태 응답이 비어 있습니다.");
+      if (controller.signal.aborted) return;
       setServices(data.services);
       setFetchedAt(data.fetchedAt);
-    } catch {
-      // 실패 시 비워두기
+    } catch (err) {
+      if (!controller.signal.aborted) setError(`상태 확인 실패: ${String(err)}`);
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
     }
-    setLoading(false);
   }
 
+  const loadInitial = useEffectEvent(load);
   useEffect(() => {
-    let cancelled = false;
-    fetch("/api/health")
-      .then((res) => res.json())
-      .then((data: { services: ServiceHealth[]; fetchedAt: string }) => {
-        if (cancelled) return;
-        setServices(data.services);
-        setFetchedAt(data.fetchedAt);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const timer = setTimeout(() => void loadInitial(), 0);
     return () => {
-      cancelled = true;
+      clearTimeout(timer);
+      requestRef.current?.abort();
     };
   }, []);
 
   const summary = (() => {
     if (loading) return { color: "bg-zinc-300", label: "확인 중" };
+    if (error || services.length === 0) return { color: "bg-amber-400", label: "확인 불가" };
     const downs = services.filter((s) => s.status === "down").length;
     const warns = services.filter((s) => s.status === "warn").length;
     if (downs > 0) return { color: "bg-red-500", label: `${downs}개 장애` };
     if (warns > 0) return { color: "bg-amber-400", label: `${warns}개 경고` };
+    const off = services.filter((s) => s.status === "off").length;
+    if (off > 0) return { color: "bg-zinc-300", label: `${off}개 미설정` };
     return { color: "bg-emerald-500", label: "정상" };
   })();
 
@@ -73,7 +77,7 @@ export function HealthIndicator() {
         title="외부 서비스 연결 상태"
       >
         <span className="flex items-center gap-1">
-          {services.length > 0 ? (
+          {!error && services.length > 0 ? (
             services.map((s) => (
               <span
                 key={s.id}
@@ -101,6 +105,7 @@ export function HealthIndicator() {
               <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
             </button>
           </div>
+          {error && <p role="alert" className="mb-2 text-xs text-amber-700">{error} 다시 확인해주세요. 아래 정보는 마지막 확인 결과입니다.</p>}
           <ul className="space-y-1.5">
             {services.map((s) => (
               <li key={s.id} className="flex items-start gap-2">

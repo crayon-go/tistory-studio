@@ -168,6 +168,7 @@ export function describePortHolder(port, execImpl = execFileSync) {
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
+  loadEnvConfig(process.cwd());
   const port = resolveStudioPort(process.env.STUDIO_PORT);
   const holder = process.platform === "win32" ? null : describePortHolder(port);
   if (holder) {
@@ -181,7 +182,7 @@ if (isMain) {
     );
     process.exitCode = 1;
   } else {
-    const supervisor = startSupervisor();
+    const supervisor = startSupervisor({ loadEnv: false, port });
     supervisor.done.then((result) => {
       process.exitCode = result.code || (result.signal === "SIGINT" ? 130 : 0);
     });

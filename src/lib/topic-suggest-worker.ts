@@ -17,6 +17,7 @@ import {
   opportunityId,
   repairTopicSuggestions,
   type FreshnessClass,
+  type TopicSuggestionCategoryShortfall,
   type TopicSuggestionContract,
 } from "@/lib/topic-suggestion-policy";
 import { fetchNaverSerpCompetition, type SerpCompetition } from "@/lib/serp-competition";
@@ -137,7 +138,8 @@ async function handleTopicSuggestJob(
     performanceWeights: gsc?.strategyWeights,
     // 전체 카테고리 새로고침은 카테고리 13개 × perCategory개를 요구하므로,
     // 근거(opportunity) 후보가 부족하면 LLM이 novel(근거 없는 창작)로 채워 다양성 캡에 걸린다.
-    limit: Math.max(30, [...categoryTargets.values()].reduce((sum, count) => sum + count, 0) + 10),
+    // 여유분까지 근거 있는 후보로 덮으려면 목표+여유분보다 더 넉넉해야 한다.
+    limit: Math.max(30, withBuffer([...categoryTargets.values()].reduce((sum, count) => sum + count, 0)) + 10),
   });
   const userPrompt = buildPrompt({
     targetCategories,
@@ -182,13 +184,15 @@ async function handleTopicSuggestJob(
     throw error;
   }
   const suggestions = repaired.items;
-  const skippedDuplicates = repaired.rejected;
 
   publishProgress(context, 95, "추천 주제 저장", "saving");
   return commitSuggestions(context, dependencies, {
     targetCategories,
     suggestions,
-    skippedDuplicates,
+    skippedDuplicates: repaired.duplicates,
+    shortfall: repaired.shortfall,
+    shortfallCategories: repaired.shortfallByCategory,
+    shortfallReasons: repaired.rejectionBreakdown,
     opportunities,
     competition,
     searchAds,
@@ -205,6 +209,9 @@ function commitSuggestions(
     targetCategories: string[];
     suggestions: Suggestion[];
     skippedDuplicates: number;
+    shortfall: number;
+    shortfallCategories: TopicSuggestionCategoryShortfall[];
+    shortfallReasons: string;
     opportunities: TopicOpportunity[];
     competition: Awaited<ReturnType<typeof fetchNaverSerpCompetition>>;
     searchAds: Awaited<ReturnType<typeof fetchNaverSearchAdKeywords>>;
@@ -275,6 +282,9 @@ function commitSuggestions(
       added: insertedIds.length,
       ids: insertedIds,
       skipped_duplicates: input.skippedDuplicates,
+      shortfall: input.shortfall,
+      shortfall_categories: input.shortfallCategories,
+      shortfall_reasons: input.shortfallReasons,
       sources: {
         trends_count: input.trends?.items.length ?? 0,
         opportunities_count: input.opportunities.length,
@@ -657,6 +667,11 @@ interface PromptInput {
   searchAds?: { keyword: string; monthlySearches: number; competition: string | null; bid: number | null }[];
 }
 
+// 검증 탈락 대비 여유분 — 20% 또는 최소 1개.
+function withBuffer(count: number): number {
+  return count + Math.max(1, Math.ceil(count * 0.2));
+}
+
 function buildPrompt(input: PromptInput): string {
   const lines: string[] = [];
 
@@ -670,18 +685,26 @@ function buildPrompt(input: PromptInput): string {
   );
   lines.push("");
 
+  // 코드가 안전·중복·다양성 검증에서 일부를 떨어뜨리므로 목표보다 조금 더 받아 둔다.
+  // 딱 맞게 받으면 한 건만 탈락해도 목표에 미달한다 — 여유분은 검증에서 그냥 남는다.
   if (input.targetCategories.length === 1) {
     lines.push(`## 목표`);
     lines.push(
-      `"${input.targetCategories[0]}" 카테고리에 추가할 신규 주제를 **${input.perCategory}개** 추천하세요.`
+      `"${input.targetCategories[0]}" 카테고리에 추가할 신규 주제를 **${withBuffer(input.perCategory)}개**` +
+        ` 추천하세요 (필요 ${input.perCategory}개 + 검증 탈락 대비 여유분).`
     );
   } else {
     lines.push(`## 목표`);
     const total = [...input.categoryTargets.values()].reduce((sum, count) => sum + count, 0);
-    lines.push(`비개발자 jobs-to-be-done 비중에 맞춰 신규 주제를 **정확히 ${total}개** 추천하세요.`);
+    lines.push(
+      `비개발자 jobs-to-be-done 비중에 맞춰 신규 주제를 **${withBuffer(total)}개** 추천하세요` +
+        ` (실제 필요 ${total}개 + 검증 탈락 대비 여유분 — 아래 카테고리별 개수를 지키면 됩니다).`
+    );
     lines.push("");
-    lines.push(`카테고리별 정확한 개수:`);
-    for (const [category, count] of input.categoryTargets) lines.push(`- ${category}: ${count}개`);
+    lines.push(`카테고리별 개수 (괄호는 여유분 포함 권장치):`);
+    for (const [category, count] of input.categoryTargets) {
+      lines.push(`- ${category}: ${count}개 (${withBuffer(count)}개까지 제안 가능)`);
+    }
   }
 
   lines.push("");

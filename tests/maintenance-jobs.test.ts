@@ -87,7 +87,6 @@ describe("maintenance scheduling", () => {
           verified: 1,
           remaining: 1,
           urlsBackfilled: 0,
-          indexRequested: 0,
           naverIndexRequested: 0,
         };
       },
@@ -115,7 +114,6 @@ describe("maintenance scheduling", () => {
         verified: 0,
         remaining: 0,
         urlsBackfilled: 0,
-        indexRequested: 0,
         naverIndexRequested: 0,
       }),
     });

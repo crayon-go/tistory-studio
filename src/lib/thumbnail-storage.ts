@@ -1,23 +1,23 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import { dataDir } from "./db";
 import { validateThumbnailBuffer } from "./thumbnail-quality";
 import type { SlotKey } from "./thumbnails-types";
+import { runtimeJoin } from "./runtime-path";
 
-const THUMBNAIL_DIR = path.join(dataDir(), "thumbnails");
+const THUMBNAIL_DIR = runtimeJoin(dataDir(), "thumbnails");
 
 export function thumbnailRootDir(): string {
   return THUMBNAIL_DIR;
 }
 
 export async function ensureThumbnailDir(draftId: number): Promise<string> {
-  const dir = path.join(THUMBNAIL_DIR, String(draftId));
+  const dir = runtimeJoin(THUMBNAIL_DIR, String(draftId));
   await fs.mkdir(dir, { recursive: true });
   return dir;
 }
 
 export function thumbnailFilePath(draftId: number, key: SlotKey): string {
-  return path.join(THUMBNAIL_DIR, String(draftId), `${key}.jpg`);
+  return runtimeJoin(THUMBNAIL_DIR, String(draftId), `${key}.jpg`);
 }
 
 export function thumbnailUrl(draftId: number, key: SlotKey, contentHash?: string): string {
@@ -33,7 +33,7 @@ export async function persistThumbnailAtomically(
 ): Promise<string> {
   const dir = await ensureThumbnailDir(draftId);
   const target = thumbnailFilePath(draftId, key);
-  const temp = path.join(dir, `.${key}.${process.pid}.${Date.now()}.tmp`);
+  const temp = runtimeJoin(dir, `.${key}.${process.pid}.${Date.now()}.tmp`);
   let handle: fs.FileHandle | null = null;
   try {
     handle = await fs.open(temp, "wx", 0o600);
@@ -62,7 +62,7 @@ export async function persistThumbnailAtomically(
 }
 
 export async function deleteThumbnailDir(draftId: number): Promise<void> {
-  await fs.rm(path.join(THUMBNAIL_DIR, String(draftId)), {
+  await fs.rm(runtimeJoin(THUMBNAIL_DIR, String(draftId)), {
     recursive: true,
     force: true,
   });

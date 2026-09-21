@@ -152,8 +152,9 @@ export async function GET() {
           AND p.cancelled_at IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM publish_job_items pji
-            WHERE pji.post_id = p.id AND pji.status = 'uncertain'
-              AND pji.resolution_outcome IS NULL
+            WHERE pji.draft_id = d.id AND (
+              pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+              OR (pji.mode = 'draft' AND pji.status = 'scheduled' AND pji.handoff_at IS NULL))
           )
           AND datetime(p.scheduled_at) <= datetime('now')
        ORDER BY p.scheduled_at ASC
@@ -178,8 +179,9 @@ export async function GET() {
           AND p.cancelled_at IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM publish_job_items pji
-            WHERE pji.post_id = p.id AND pji.status = 'uncertain'
-              AND pji.resolution_outcome IS NULL
+            WHERE pji.draft_id = d.id AND (
+              pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+              OR (pji.mode = 'draft' AND pji.status = 'scheduled' AND pji.handoff_at IS NULL))
           )
           AND datetime(p.scheduled_at) > datetime('now')
        ORDER BY p.scheduled_at ASC
@@ -200,7 +202,7 @@ export async function GET() {
               p.tistory_url, p.schedule_verification_detail, j.status as job_status
        FROM publish_job_items pji
        JOIN jobs j ON j.id = pji.job_id
-       JOIN posts p ON p.id = pji.post_id
+       LEFT JOIN posts p ON p.id = pji.post_id
        WHERE pji.status = 'uncertain' AND pji.resolution_outcome IS NULL
        ORDER BY pji.updated_at DESC
        LIMIT 50`

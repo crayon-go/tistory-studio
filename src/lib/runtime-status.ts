@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import path from "node:path";
 import { dataDir } from "./db";
 import type { BackupSchedulerState, WorkerRuntimeStatus } from "./ops-types";
+import { runtimeJoin } from "./runtime-path";
 
 const WORKER_STATUS_FILE = "worker-status.json";
 const BACKUP_STATUS_FILE = "backup-status.json";
@@ -16,7 +16,7 @@ interface WorkerStatusFile {
 }
 
 export function runtimeDir(): string {
-  return path.join(dataDir(), "runtime");
+  return runtimeJoin(dataDir(), "runtime");
 }
 
 export function startWorkerHeartbeat(
@@ -78,8 +78,8 @@ export function readBackupSchedulerState(): BackupSchedulerState | null {
 function writeRuntimeJson(name: string, value: unknown): void {
   const dir = runtimeDir();
   fs.mkdirSync(dir, { recursive: true });
-  const target = path.join(dir, name);
-  const temporary = path.join(dir, `.${name}.${process.pid}.${Date.now()}.tmp`);
+  const target = runtimeJoin(dir, name);
+  const temporary = runtimeJoin(dir, `.${name}.${process.pid}.${Date.now()}.tmp`);
   try {
     fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(temporary, target);
@@ -90,7 +90,7 @@ function writeRuntimeJson(name: string, value: unknown): void {
 
 function readRuntimeJson<T>(name: string): T | null {
   try {
-    return JSON.parse(fs.readFileSync(path.join(runtimeDir(), name), "utf8")) as T;
+    return JSON.parse(fs.readFileSync(runtimeJoin(runtimeDir(), name), "utf8")) as T;
   } catch {
     return null;
   }

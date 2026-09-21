@@ -49,6 +49,11 @@ export async function GET() {
        JOIN topics t ON t.id = d.topic_id
        WHERE t.status = 'scheduled' AND p.scheduled_at IS NOT NULL
          AND p.cancelled_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM publish_job_items pji WHERE pji.draft_id = d.id AND (
+             pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+             OR (pji.mode = 'draft' AND pji.status = 'scheduled' AND pji.handoff_at IS NULL))
+         )
        ORDER BY p.scheduled_at ASC
        LIMIT 5`
     )

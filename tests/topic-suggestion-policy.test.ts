@@ -41,6 +41,14 @@ function suggestion(overrides: Partial<TopicSuggestionContract> = {}): TopicSugg
 }
 
 describe("topic suggestion policy", () => {
+  it("does not treat 요약 도구 추천 as medication advice", () => {
+    for (const title of ["요약 도구 추천", "AI 회의록 요약 도구 추천", "계약 요약 도구 추천"]) {
+      assert.equal(isYmyTopic(title), false, title);
+    }
+    for (const title of ["약 추천", "약을 추천하는 AI", "의약품 추천", "혈압 치료 방법 추천", "복용 중인 약 해석"]) {
+      assert.equal(isYmyTopic(title), true, title);
+    }
+  });
   it("allocates a full batch toward non-developer categories while preserving total", () => {
     const allocation = buildCategoryAllocation(null, 3);
     assert.equal([...allocation.values()].reduce((sum, count) => sum + count, 0), CATEGORY_OPTIONS.length * 3);
@@ -198,6 +206,68 @@ describe("topic suggestion policy", () => {
       existing: [],
     });
     assert.equal(result.items[0].title, "Claude Code 단축키 가이드");
+  });
+
+  // 예전에는 39개 목표에 38개가 통과해도 배치 전체를 버렸다 — 통과한 38개와
+  // 생성 비용이 같이 날아갔다. 지금은 받고 부족분을 보고한다.
+  it("keeps a nearly complete batch instead of discarding everything", () => {
+    const result = repairTopicSuggestions({
+      suggestions: [
+        suggestion({ title: "Claude Code 설치가 맥에서 멈출 때 볼 곳", keyword: "Claude Code 설치 멈춤" }),
+        suggestion({ title: "Claude Code 권한 오류, 먼저 확인할 설정 두 곳", keyword: "Claude Code 권한 오류" }),
+        suggestion({ title: "Claude Code 대화 기록은 어디에 저장되나", keyword: "Claude Code 대화 기록" }),
+        suggestion({ title: "Claude Code 무료 사용량이 어디까지 되나", keyword: "Claude Code 무료 사용량" }),
+      ],
+      opportunities: [opportunity],
+      categoryTargets: new Map([[CATEGORY_OPTIONS[0], 5]]),
+      existing: [],
+    });
+    assert.equal(result.items.length, 4);
+    assert.equal(result.shortfall, 1);
+    assert.deepEqual(result.shortfallByCategory, [
+      { category: CATEGORY_OPTIONS[0], target: 5, selected: 4, candidates: 4 },
+    ]);
+  });
+
+  // 부족의 원인이 아닌 후보까지 세면 메시지가 오해를 만든다 — 1차에서 캡에 걸렸다가
+  // 2차에서 채택된 후보, 그리고 목표를 채운 뒤 남은 여유분은 원인이 아니다.
+  it("reports only candidates that stayed unused as the shortfall cause", () => {
+    const result = repairTopicSuggestions({
+      suggestions: [
+        suggestion({ title: "Claude Code 설치가 맥에서 멈출 때 볼 곳", keyword: "Claude Code 설치 멈춤" }),
+        suggestion({ title: "Cursor 자동완성이 느릴 때 확인할 설정", keyword: "Cursor 자동완성" }),
+        // novel 캡(2개 목표 → 0개 허용)에 1차에서 걸리지만 2차에서 되살아난다.
+        suggestion({
+          title: "NotebookLM 요약 출처가 안 보일 때 볼 위치",
+          keyword: "NotebookLM 요약 출처",
+          opportunityId: "novel",
+          novelReason: "후보 밖 신규 도구",
+        }),
+      ],
+      opportunities: [opportunity],
+      categoryTargets: new Map([[CATEGORY_OPTIONS[0], 2]]),
+      existing: [],
+    });
+    assert.equal(result.items.length, 2);
+    assert.equal(result.shortfall, 0);
+    assert.equal(result.rejectionBreakdown, "");
+  });
+
+  // 절반 넘게 비면 데이터·프롬프트 문제다 — 부족 카테고리와 후보 수를 메시지에 담는다.
+  it("fails with category-level accounting when the batch is mostly empty", () => {
+    assert.throws(
+      () => repairTopicSuggestions({
+        suggestions: [suggestion({ title: "Claude Code 설치가 맥에서 멈출 때 볼 곳", keyword: "Claude Code 설치 멈춤" })],
+        opportunities: [opportunity],
+        categoryTargets: new Map([[CATEGORY_OPTIONS[0], 5]]),
+        existing: [],
+      }),
+      (error: Error) => {
+        assert.match(error.message, /계약 불충족: 5개 필요.*1개/);
+        assert.match(error.message, /부족 카테고리:.*1\/5\(후보 1\)/);
+        return true;
+      }
+    );
   });
 
   it("filters unsupported experiential title promises", () => {

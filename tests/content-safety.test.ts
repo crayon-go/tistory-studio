@@ -10,6 +10,35 @@ const emptyBundle: ContentEvidenceBundle = {
 };
 
 describe("content safety audit", () => {
+  it("does not treat dates in source URLs as claims, but still checks visible dates", () => {
+    const input = { title: "VS Code 자동완성 점검", metaDescription: "자동완성을 점검합니다.", finalLead: "자동완성을 점검합니다.", evidenceBundle: emptyBundle };
+    const urls = "[공식 블로그](https://code.visualstudio.com/blogs/2021/02/16/extension-bisect) 및 https://example.test/2021/02/16";
+    assert.equal(auditContentSafety({ ...input, bodyMd: urls }).findings.some(item => item.code === "unsupported_date"), false);
+    assert.equal(auditContentSafety({ ...input, bodyMd: `[2021년 2월에 출시](https://example.test/guide)` }).findings.some(item => item.code === "unsupported_date"), true);
+  });
+  it("does not accept SYSTEM_CONTEXT as evidence for product claims", () => {
+    const audit = auditContentSafety({
+      title: "도구 2026년 안내", metaDescription: "", finalLead: "도구 안내",
+      bodyMd: "요금은 20달러이고 버전은 2.0입니다. 2026년 7월 출시됐습니다.",
+      evidenceBundle: { ...emptyBundle, entries: [{ id: "system", type: "SYSTEM_CONTEXT", source: "system", sourceUrl: null, fact: "20달러 2.0 2026년 7월", retrievedAt: emptyBundle.collectedAt }] },
+    });
+    for (const code of ["unsupported_price", "unsupported_version", "unsupported_date", "unsupported_title_freshness"]) {
+      assert.ok(audit.findings.some((finding) => finding.code === code), code);
+    }
+  });
+
+  it("requires numeric boundaries while still accepting exact normalized official values", () => {
+    for (const [fact, unsupported] of [["120달러, 12.0, 120GB", true], ["1.20달러, 12.0, 1,120GB", true], ["20 달러, 2.0, 20 GB", false]] as const) {
+      const audit = auditContentSafety({
+        title: "도구 사양", metaDescription: "", finalLead: "도구 사양",
+        bodyMd: "요금 20달러, 버전 2.0, 저장 공간 20GB까지 제공됩니다.",
+        evidenceBundle: { ...emptyBundle, entries: [{ id: "official", type: "OFFICIAL_SOURCE", source: "official", sourceUrl: "https://example.test", fact, retrievedAt: emptyBundle.collectedAt }] },
+      });
+      for (const code of ["unsupported_price", "unsupported_version", "unsupported_quota"]) {
+        assert.equal(audit.findings.some((finding) => finding.code === code), unsupported, `${fact}: ${code}`);
+      }
+    }
+  });
   it("does not confuse reader instructions or product capabilities with author experience", () => {
     const audit = auditContentSafety({
       title: "Ollama 업데이트 확인 순서",
@@ -17,6 +46,8 @@ describe("content safety audit", () => {
       bodyMd: [
         "Ollama는 로컬에서 모델을 직접 실행하게 해주는 도구입니다.",
         "업데이트 전에는 공식 릴리스 페이지에서 직접 확인하세요.",
+        "문제가 해결되지 않으면 다음 설정을 확인합니다.",
+        "브라우저도 설치 상태를 확인할 수 있습니다.",
       ].join("\n\n"),
       finalLead: "Ollama 업데이트 전에 공식 릴리스를 확인하는 순서입니다.",
       evidenceBundle: emptyBundle,

@@ -15,7 +15,6 @@ let applyRoute: typeof import("../src/app/api/gsc/refresh-tasks/apply/route");
 let tasksRoute: typeof import("../src/app/api/gsc/refresh-tasks/route");
 let detailRoute: typeof import("../src/app/api/gsc/refresh-tasks/jobs/[jobId]/route");
 let cancelRoute: typeof import("../src/app/api/gsc/refresh-tasks/jobs/[jobId]/cancel/route");
-let resolutionRoute: typeof import("../src/app/api/gsc/refresh-tasks/apply-attempts/[attemptId]/resolution/route");
 
 before(async () => {
   dbMod = await import("../src/lib/db");
@@ -26,7 +25,6 @@ before(async () => {
   tasksRoute = await import("../src/app/api/gsc/refresh-tasks/route");
   detailRoute = await import("../src/app/api/gsc/refresh-tasks/jobs/[jobId]/route");
   cancelRoute = await import("../src/app/api/gsc/refresh-tasks/jobs/[jobId]/cancel/route");
-  resolutionRoute = await import("../src/app/api/gsc/refresh-tasks/apply-attempts/[attemptId]/resolution/route");
 });
 
 beforeEach(() => {
@@ -75,7 +73,7 @@ describe("rewrite durable APIs", () => {
     assert.equal(rewriteJobs.getRewriteApplyAttempt(body.attemptId)?.state, "cancelled");
   });
 
-  it("blocks deletion only while a submission is in flight, not after it settles", async () => {
+  it("blocks deletion during submission and uncertainty, then allows confirmed completion", async () => {
     const taskId = insertTask(true);
     const queued = rewriteJobs.enqueueRewriteApply(taskId);
     // 최종 저장 요청이 나간 순간(submitting)에는 삭제를 막는다.
@@ -85,13 +83,62 @@ describe("rewrite durable APIs", () => {
     dbMod.db().prepare("UPDATE jobs SET status = 'running' WHERE id = ?").run(queued.job.id);
     const blocked = await tasksRoute.DELETE(new Request(`http://localhost/api/gsc/refresh-tasks?id=${taskId}`, { method: "DELETE" }));
     assert.equal(blocked.status, 409);
-    // 결과 확인 절차 없이 완료(applied)로 확정되면 삭제할 수 있다.
+    dbMod.db().prepare("UPDATE rewrite_apply_attempts SET state = 'uncertain' WHERE id = ?").run(queued.attempt.id);
+    dbMod.db().prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(queued.job.id);
+    assert.equal((await tasksRoute.DELETE(new Request(`http://localhost/api/gsc/refresh-tasks?id=${taskId}`))).status, 409);
+    // Only a resolved external outcome allows deletion.
     dbMod.db().prepare(
       `UPDATE rewrite_apply_attempts SET state = 'applied' WHERE id = ?`
     ).run(queued.attempt.id);
     dbMod.db().prepare("UPDATE jobs SET status = 'succeeded' WHERE id = ?").run(queued.job.id);
     const deletion = await tasksRoute.DELETE(new Request(`http://localhost/api/gsc/refresh-tasks?id=${taskId}`, { method: "DELETE" }));
     assert.equal(deletion.status, 200);
+  });
+
+  for (const state of ["submitting", "uncertain"]) {
+    it(`blocks a regenerated suggestion and task deletion while any prior revision is ${state}`, async () => {
+      const taskId = insertTask(true);
+      const queued = rewriteJobs.enqueueRewriteApply(taskId);
+      dbMod.db().prepare("UPDATE rewrite_apply_attempts SET state = ? WHERE id = ?").run(state, queued.attempt.id);
+      dbMod.db().prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(queued.job.id);
+      dbMod.db().prepare("UPDATE content_refresh_tasks SET suggestion_revision = 2, suggested_title = 'regenerated', latest_apply_attempt_id = NULL WHERE id = ?").run(taskId);
+      const response = await applyRoute.POST(jsonRequest("/apply", { id: taskId }));
+      assert.equal(response.status, 409);
+      assert.equal((await tasksRoute.DELETE(new Request(`http://localhost/api/gsc/refresh-tasks?id=${taskId}`))).status, 409);
+      assert.deepEqual(dbMod.db().prepare("SELECT COUNT(*) n FROM rewrite_apply_attempts").get(), { n: 1 });
+      assert.deepEqual(dbMod.db().prepare("SELECT COUNT(*) n FROM jobs").get(), { n: 1 });
+    });
+  }
+
+  it("blocks new tasks and URL aliases for a detached unresolved remote post", async () => {
+    const taskId = insertTask(true);
+    const queued = rewriteJobs.enqueueRewriteApply(taskId);
+    dbMod.db().prepare("UPDATE rewrite_apply_attempts SET state = 'uncertain', task_id = NULL WHERE id = ?").run(queued.attempt.id);
+    dbMod.db().prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(queued.job.id);
+    dbMod.db().prepare("UPDATE content_refresh_tasks SET page = 'https://example.tistory.com/m/123?alias=1', latest_apply_attempt_id = NULL WHERE id = ?").run(taskId);
+    assert.equal((await applyRoute.POST(jsonRequest("/apply", { id: taskId }))).status, 409);
+    assert.equal((await tasksRoute.DELETE(new Request(`http://localhost/api/gsc/refresh-tasks?id=${taskId}`))).status, 409);
+    dbMod.db().prepare("UPDATE content_refresh_tasks SET page = 'https://example.tistory.com/456' WHERE id = ?").run(taskId);
+    assert.equal((await applyRoute.POST(jsonRequest("/apply", { id: taskId }))).status, 202, "another remote post is independent");
+  });
+
+  it("rechecks remote uncertainty at the fence and retry, including already-prepared work", () => {
+    const taskId = insertTask(true);
+    const first = rewriteJobs.enqueueRewriteApply(taskId);
+    dbMod.db().prepare("UPDATE content_refresh_tasks SET suggestion_revision = 2 WHERE id = ?").run(taskId);
+    const second = rewriteJobs.enqueueRewriteApply(taskId);
+    dbMod.db().prepare("UPDATE rewrite_apply_attempts SET state = 'uncertain', task_id = NULL WHERE id = ?").run(first.attempt.id);
+    dbMod.db().prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(first.job.id);
+    const claim = jobs.claimJob({ id: second.job.id, owner: "fence-test" });
+    assert.ok(claim);
+    assert.throws(() => rewriteJobs.createApplySubmissionFence(second.attempt.id, second.job.id, claim.lease_token), /수동 확인/);
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(second.attempt.id)?.state, "prepared");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(second.attempt.id)?.submission_token, null);
+    jobs.failJob(second.job.id, claim.lease_token, "blocked");
+    assert.throws(() => rewriteJobs.retryRewriteJob(second.job.id), /수동 확인/);
+    assert.deepEqual(dbMod.db().prepare("SELECT COUNT(*) n FROM jobs").get(), { n: 2 });
+    rewriteJobs.resolveRewriteApplyAttempt(first.attempt.id, { outcome: "confirmed_absent", note: "isolated test confirmation" });
+    assert.equal(rewriteJobs.retryRewriteJob(second.job.id).status, "pending");
   });
 
   it("rejects malformed IDs and apply without a suggestion", async () => {

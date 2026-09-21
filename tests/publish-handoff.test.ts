@@ -127,6 +127,15 @@ describe("draft handoff to a human publisher", () => {
     );
   });
 
+  it("cannot bypass unknown draft-save recovery through ordinary handoff", () => {
+    const fixture = insertAwaitingHandoff({ status: "uncertain" });
+    for (const outcome of ["published", "discarded"] as const) {
+      assert.throws(() => handoff.completePublishHandoff(fixture.itemId, { outcome }), /임시저장 완료 상태가 아닙니다/);
+    }
+    assert.equal(itemRow(fixture.itemId).handoff_at, null);
+    assert.equal((dbMod.db().prepare("SELECT COUNT(*) AS c FROM posts").get() as { c: number }).c, 0);
+  });
+
   it("serves the queue and validates the route contract", async () => {
     const fixture = insertAwaitingHandoff();
     const list = await listRoute.GET();

@@ -15,39 +15,106 @@ export interface LinkSourceRow {
   tistory_url: string | null;
 }
 
-// 발행된 글들 중 대상 텍스트(제목+키워드+본문 등)와 관련 높은 순으로 내부 링크 후보를 뽑는다.
-// 점수: 같은 카테고리 +4, 후보 키워드가 대상 텍스트에 등장 +6, 후보 제목 단어 일치 +1씩.
+const GENERIC_LINK_WORDS = new Set(
+  "ai llm 도구 방법 정리 추천 가이드 입문 초보 초보자 사용 사용법 활용 활용법 설정 설치 비교 차이 가격 비용 요금 요금제 무료 유료 최신 업데이트 출시 해결 오류 에러 안내 소개 알아보기 총정리 완벽 핵심 기본 기초 실전 한눈 체크리스트 개발 기술 모델 인공지능 생성형 자동화 code tool tools guide how to the a an and for with in of vs".split(" ")
+);
+
+function linkTopicWords(text: string): string[] {
+  const words = text.normalize("NFC").toLowerCase().match(/[a-z0-9]+(?:[.-][a-z0-9]+)*(?:\+\+|#)?|[가-힣]+/g) ?? [];
+  return [...new Set(words.flatMap((word) => {
+    const variants = [word];
+    const suffix = word.match(/(에서|으로|에게|까지|부터|처럼|보다|을|를|은|는|이|가|에|와|과|로|의|도)$/)?.[0];
+    if (suffix === word) return []; // Standalone particles split from Latin product names.
+    const stem = suffix ? word.slice(0, -suffix.length) : "";
+    if (suffix && /^[가-힣]{2,}$/.test(stem)) {
+      // Keep names intact; particle variants need valid endings (final ㄹ = 8 takes 로).
+      const batchim = (stem.charCodeAt(stem.length - 1) - 0xac00) % 28;
+      const compatible = /^(을|은|이|과)$/.test(suffix) ? batchim !== 0
+        : /^(를|는|가|와)$/.test(suffix) ? batchim === 0
+        : suffix === "으로" ? batchim !== 0 && batchim !== 8
+        : suffix === "로" ? batchim === 0 || batchim === 8
+        : true;
+      if (compatible) variants.push(stem);
+    }
+    if (variants.some((variant) => GENERIC_LINK_WORDS.has(variant.replace(/(하기|하는)$/, "")))) return [];
+    return variants;
+  }).filter((word) => word.length >= 2 && !/^\d+$/.test(word)))];
+}
+
+// Pure URL validation: ownership is checked by the server-side source lookup.
+export function normalizedLinkUrl(value: string | null): string | null {
+  if (!value || !/^https?:\/\//i.test(value) || /[\s\\<>]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return null;
+    url.hash = "";
+    url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+// Ignore generated recommendations when measuring the article's own subject.
+export function stripRelatedPostsSection(bodyMd: string): string {
+  const kept: string[] = [];
+  let fence: { marker: string; length: number } | null = null;
+  let skipping = false;
+  for (const line of bodyMd.match(/[^\n]*(?:\n|$)/g) ?? []) {
+    const text = line.replace(/\r?\n$/, "");
+    const marker = text.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      // Shorter runs, the other marker, and runs with info text cannot close a fence.
+      if (marker && marker[1][0] === fence.marker && marker[1].length >= fence.length && /^[\t ]*$/.test(marker[2])) {
+        fence = null;
+      }
+    } else if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = { marker: marker[1][0], length: marker[1].length };
+    } else {
+      const heading = text.match(/^ {0,3}(#{1,2})(?:[\t ]+(.*))?$/);
+      if (heading) {
+        const title = (heading[2] ?? "").replace(/[\t ]+#+[\t ]*$/, "").trim();
+        skipping = heading[1] === "##" && title === "함께 보면 좋은 글";
+      }
+    }
+    if (!skipping) kept.push(line);
+  }
+  return kept.join("");
+}
+
+// Category only breaks ties after substantive topic overlap has been established.
 export function rankLinkCandidates(
   targetText: string,
   targetCategory: string,
   rows: LinkSourceRow[],
   limit = 5
 ): LinkCandidate[] {
-  const text = targetText.toLowerCase();
+  const targetWords = new Set(linkTopicWords(targetText));
+  const seenUrls = new Set<string>();
+  const seenTitles = new Set<string>();
   return rows
     .map((row) => {
-      let score = 0;
-      const reasons: string[] = [];
-      if (row.category === targetCategory) {
-        score += 4;
-        reasons.push("같은 카테고리");
-      }
-      if (row.keyword && text.includes(row.keyword.toLowerCase())) {
-        score += 6;
-        reasons.push(`본문에 '${row.keyword}' 언급`);
-      }
-      for (const word of titleWords(row.title)) {
-        if (text.includes(word.toLowerCase())) score += 1;
-      }
-      return { row, score, reason: reasons.join(" · ") || "주제 유사" };
+      const overlap = linkTopicWords(`${row.title} ${row.keyword ?? ""}`).filter((word) => targetWords.has(word));
+      const sameCategory = row.category === targetCategory;
+      return {
+        row, url: normalizedLinkUrl(row.tistory_url), score: overlap.length, sameCategory,
+        reason: `주제 일치: ${overlap.join(", ")}${sameCategory ? " · 같은 카테고리" : ""}`,
+      };
     })
-    .filter((item) => item.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit)
+    .filter((item) => item.score > 0 && item.url && item.row.title?.trim())
+    .sort((a, b) => b.score - a.score || Number(b.sameCategory) - Number(a.sameCategory))
+    .filter((item) => {
+      const title = item.row.title.normalize("NFC").trim().toLowerCase().replace(/\s+/g, " ");
+      if (seenUrls.has(item.url!) || seenTitles.has(title)) return false;
+      seenUrls.add(item.url!);
+      seenTitles.add(title);
+      return true;
+    })
+    .slice(0, Math.max(0, limit))
     .map((item) => ({
       title: item.row.title,
-      url: item.row.tistory_url,
-      anchorText: item.row.keyword || item.row.title,
+      url: item.url,
+      anchorText: item.row.title,
       reason: item.reason,
     }));
 }
@@ -90,7 +157,7 @@ export function topicPriority(
   if (topic.status === "queued") score += 25;
   if (topic.keyword) score += 10;
   score += Math.max(0, 4 - topic.difficulty) * 5;
-  if (/2026|최신|출시|업데이트|비교|가격|설치|사용법/i.test(topic.title)) score += 10;
+  if (/최신|출시|업데이트|비교|가격|설치|사용법/i.test(topic.title)) score += 10;
   if (topic.opportunity_score != null) score += Math.round(topic.opportunity_score / 5);
   if (topic.opportunity_type === "gsc_expand") score += 8;
   if (topic.opportunity_type === "longtail_problem") score += 6;

@@ -4,7 +4,7 @@
 // 경험을 요구했고, 근거 주입 단계가 없어 학습 컷오프가 있는 모델이 수치를 창작했다
 // (실증: draft 135가 구식 nvm 버전 단정, draft 110이 경험담 창작).
 //
-// 접근: 주제 엔티티의 공식 문서/저장소를 fetch해 최신 버전·요금 관련 문장을 추출한다.
+// 접근: 주제 엔티티의 공식 문서/저장소를 fetch해 버전 정보와 관련 원문을 추출한다.
 // - 소스는 화이트리스트(공식 도메인)만 사용 — 임의 웹문서는 신뢰 불가
 // - 수집 실패는 초안 생성을 막지 않는다 (fail-safe). 시트가 비면 프롬프트에
 //   "검증된 수치가 없으니 구체 수치를 단정하지 말라"는 지시가 대신 들어간다.
@@ -34,11 +34,11 @@ export interface FactSheet {
 
 const FETCH_TIMEOUT = 6000;
 
-// 엔티티별 공식 팩트 소스. fetch 결과에서 버전·요금 정보를 추출한다.
+// 엔티티별 공식 팩트 소스. 문서는 출처별 우선순위로 원문을 선택한다.
 // npm 레지스트리·GitHub API는 구조화돼 있어 가장 신뢰도 높음.
 interface FactSource {
   match: RegExp;
-  fetchFacts: (fetchImpl: typeof fetch) => Promise<FactSheetEntry[]>;
+  fetchFacts: (fetchImpl: typeof fetch, errors: string[]) => Promise<FactSheetEntry[]>;
 }
 
 const FACT_SOURCES: FactSource[] = [
@@ -103,11 +103,88 @@ const FACT_SOURCES: FactSource[] = [
   },
   {
     match: /vs\s*code|vscode|intellisense|extension\s*bisect|확장.*이등분/i,
-    fetchFacts: async (fetchImpl) => (await Promise.all([
-      officialDocExcerpt("https://code.visualstudio.com/docs/editing/intellisense", "VS Code IntelliSense 공식 문서", /IntelliSense|suggestion|completion|Ctrl\+Space/i, fetchImpl),
-      officialDocExcerpt("https://code.visualstudio.com/docs/getstarted/keybindings", "VS Code 키보드 단축키 공식 문서", /keyboard|shortcut|keybinding|Ctrl\+Space/i, fetchImpl),
-      officialDocExcerpt("https://code.visualstudio.com/blogs/2021/02/16/extension-bisect", "VS Code Extension Bisect 공식 문서", /Extension Bisect|extension|problem/i, fetchImpl),
-    ])).flat(),
+    fetchFacts: (fetchImpl, errors) => officialDocs([
+      ["https://code.visualstudio.com/docs/editing/intellisense", "VS Code IntelliSense 공식 문서", [
+        /VS Code IntelliSense offers different types of completions/,
+        /VS Code IntelliSense features are powered by a language service/,
+        /"editor\.quickSuggestions":/, /"editor\.suggestOnTriggerCharacters":/,
+        /You can trigger IntelliSense/, /If you find IntelliSense has stopped working/,
+        /Visual Studio Code IntelliSense is provided/,
+      ], 3300],
+      ["https://code.visualstudio.com/docs/configure/keybindings", "VS Code 키보드 단축키 공식 문서", [
+        /VS Code gives you precise control over when your keyboard shortcuts are enabled/,
+        /Rules are evaluated from bottom to top/,
+        /The first rule that matches both the key and when clause/,
+        /VS Code keeps track of the keyboard shortcuts you have customized in the keybindings\.json file/,
+        /To troubleshoot keyboard shortcut problems/, /Right-click.*Show Same Keybindings/,
+        /You can then press your desired keyboard shortcut/,
+      ], 1400],
+      ["https://code.visualstudio.com/blogs/2021/02/16/extension-bisect", "VS Code Extension Bisect 공식 문서", [
+        /Help: Start Extension Bisect/, /Keep in mind that extension bisect/,
+        /Lastly, you might notice that bisect/,
+      ], 800],
+      ["https://code.visualstudio.com/docs/configure/settings", "VS Code 설정 공식 문서", [
+        /VS Code stores setting values in a settings\.json file/,
+        /You can also review and edit the settings\.json file directly/,
+      ], 500],
+    ], fetchImpl, errors),
+  },
+  {
+    match: /\bgit\b.*\b(merge|rebase)\b|\b(merge|rebase)\b.*\bgit\b/i,
+    fetchFacts: (fetchImpl, errors) => officialDocs([
+      ["https://git-scm.com/book/en/v2/Git-Branching-Rebasing", "Pro Git: Rebasing", [
+        /Do not rebase commits that exist outside your repository/,
+        /When you rebase stuff/, /If you only ever rebase commits/,
+        /Now, the snapshot pointed to/,
+      ], 1600],
+      ["https://git-scm.com/docs/git-merge", "Git merge reference", [
+        /If all named commits are already ancestors of HEAD/,
+        /A merge stops if/,
+        /^Incorporates changes from the named commits/, /^With --ff,/, /^With --no-ff,/,
+        /If there were uncommitted worktree changes present/,
+        /^Resolve the conflicts\. Git will mark/,
+      ], 1900],
+      ["https://git-scm.com/docs/git-rebase", "Git rebase reference", [
+        /You want to transplant the commits you made on topic/,
+        /Update your branch to point to the final commit/,
+        /^Transplant a series of commits/, /^If there is a merge conflict during this process/,
+        /^Resolve the conflict\./, /^Stop the git rebase and return/,
+        /^Abort the rebase operation and reset HEAD to the original branch/,
+      ], 1900],
+    ], fetchImpl, errors),
+  },
+  {
+    match: /notebook\s*lm|노트북\s*lm/i,
+    fetchFacts: (fetchImpl, errors) => officialDocs([
+      ["https://support.google.com/gemininotebook/answer/16206563?hl=en", "NotebookLM / Gemini Notebook: Create a notebook", [
+        /On your device, open/, /To create a new notebook, select/, /To add a source, in the pop-up window/,
+        /Select the sources you want to upload/, /The .Chat. panel displays a generated summary/,
+        /Each notebook is independent/,
+      ], 800],
+      ["https://support.google.com/gemininotebook/answer/16215270?hl=en", "NotebookLM / Gemini Notebook: Sources and summaries", [
+        /If the source content is too short/,
+        /^A source is a copy/, /Microsoft Word.*PDF files/, /Each source can contain/,
+        /Ask for a summary of specific topics/, /Find an auto-generated summary/,
+        /To get more focused summaries/, /To chat with a specific set of sources/,
+        /PDFs uploaded through URLs/, /Avoid uploading documents/,
+      ], 1800],
+      ["https://support.google.com/gemininotebook/answer/16179559?hl=en", "NotebookLM / Gemini Notebook: Chat and citations", [
+        /^To answer your questions and perform actions/, /To get the full quoted text/,
+        /To navigate directly to the quote/, /To pin .* chat responses/,
+        /When you save a response as a note/,
+        /You can use .*agentic capabilities and advanced reasoning/,
+        /You can use this chat experience with or without sources/,
+        /These new functions are experimental/,
+      ], 1400],
+      ["https://support.google.com/gemininotebook/answer/16213268?hl=en", "NotebookLM / Gemini Notebook: Plan limits", [
+        /^Gemini Notebook Standard.*Gemini Notebook in Plus/,
+        /^Usage Limits \(Subject to Change\)/, /^Sources 50\/notebook/,
+      ], 600],
+      ["https://support.google.com/gemininotebook/answer/16262519?hl=en", "NotebookLM / Gemini Notebook: Notes support", [
+        /mobile app does not support this feature at this time/,
+        /Save a chat response to notes:/,
+      ], 500],
+    ], fetchImpl, errors),
   },
   {
     match: /gemini/i,
@@ -129,25 +206,16 @@ export async function buildFactSheet(topic: {
   const matched = FACT_SOURCES.filter((s) => s.match.test(text)).slice(0, 3);
   for (const source of matched) {
     try {
-      entries.push(...(await source.fetchFacts(options.fetch ?? fetch)));
+      entries.push(...(await source.fetchFacts(options.fetch ?? fetch, errors)));
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
   }
-  // 오늘 날짜는 항상 포함 — "글 작성 시점" 서술의 기준점.
-  entries.push({
-    id: "system-date",
-    type: "SYSTEM_CONTEXT",
-    source: "system",
-    sourceUrl: null,
-    fact: `오늘 날짜: ${new Date().toISOString().slice(0, 10)}`,
-    retrievedAt: new Date().toISOString(),
-  });
   return { entries: normalizeEntries(entries), errors, collectedAt: new Date().toISOString() };
 }
 
 // 팩트 시트를 초안 user prompt 섹션으로 포맷.
-// 시트가 빈약하면(날짜뿐) 수치 창작 금지 지시를 강하게 넣는다.
+// 제품 근거가 없어도 수치 창작 금지 지시는 유지한다.
 export function formatFactSheet(sheet: FactSheet): string[] {
   const bundle = factSheetEvidenceBundle(sheet);
   const lines: string[] = [
@@ -159,7 +227,7 @@ export function formatFactSheet(sheet: FactSheet): string[] {
     lines.push(
       `<${entry.type} id="${entry.id}" source="${entry.source}"${url} retrieved_at="${entry.retrievedAt}">`,
       `<FACT>${entry.fact}</FACT>`,
-      ...(entry.excerpt ? [`<EXCERPT>${entry.excerpt}</EXCERPT>`] : []),
+      ...(entry.excerpt && entry.excerpt !== entry.fact ? [`<EXCERPT>${entry.excerpt}</EXCERPT>`] : []),
       `</${entry.type}>`
     );
   }
@@ -168,7 +236,9 @@ export function formatFactSheet(sheet: FactSheet): string[] {
     "",
     "근거 규칙: 가격·할당량·날짜·버전·소요시간·벤치마크는 OFFICIAL_SOURCE 또는 AUTHOR_EVIDENCE의 FACT에 있는 값만 씁니다. " +
       "'약', '대략'을 붙여도 근거 없는 숫자를 만들 수 없습니다. 1인칭 사용·측정·실패·성공 경험은 AUTHOR_EVIDENCE가 있을 때만 씁니다. " +
-      "근거가 없으면 숫자와 경험담을 생략하고 독자가 공식 문서에서 확인할 항목을 안내합니다."
+      "SYSTEM_CONTEXT는 작성 시점 참고이며 제품의 출시일·가격·버전 근거가 아닙니다. " +
+      "근거가 없으면 숫자와 경험담을 생략하고 독자가 공식 문서에서 확인할 항목을 안내합니다. " +
+      "공식 사실을 쓸 때는 제공된 source URL로 직접 연결하세요. URL이나 구체적인 결과를 만들지 마세요."
   );
   return lines;
 }
@@ -194,7 +264,7 @@ function normalizeEntries(entries: FactSheetEntry[], fallbackTime = new Date().t
   return entries.map((entry, index) => ({
     ...entry,
     id: entry.id ?? `official-${index + 1}`,
-    type: entry.type ?? "OFFICIAL_SOURCE",
+    type: entry.type ?? (entry.source === "system" ? "SYSTEM_CONTEXT" : "OFFICIAL_SOURCE"),
     sourceUrl: entry.sourceUrl === undefined
       ? (/^https?:\/\//.test(entry.source) ? entry.source : entry.source === "system" ? null : `https://${entry.source}`)
       : entry.sourceUrl,
@@ -238,34 +308,85 @@ async function pageExists(url: string, fact: string, fetchImpl: typeof fetch): P
     method: "HEAD",
     signal: AbortSignal.timeout(FETCH_TIMEOUT),
   }).catch(() => null);
-  return res?.ok ? [{ source: url, fact }] : [];
+  return res?.ok ? [{ source: url, type: "SYSTEM_CONTEXT", fact: `${fact} (HEAD 접근 확인만 수행; 가격·플랜 내용 미검증)` }] : [];
+}
+
+async function officialDocs(
+  sources: [url: string, label: string, relevant: RegExp[], maxChars: number][],
+  fetchImpl: typeof fetch,
+  errors: string[]
+): Promise<FactSheetEntry[]> {
+  const results = await Promise.allSettled(sources.map(async ([url, label, relevant, maxChars]) => {
+    const missing: string[] = [];
+    const entries = await officialDocExcerpt(url, label, relevant, fetchImpl, maxChars, missing);
+    return { entries, missing };
+  }));
+  return results.flatMap((result, index) => {
+    if (result.status === "fulfilled") {
+      errors.push(...result.value.missing);
+      return result.value.entries;
+    }
+    errors.push(`${sources[index][0]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+    return [];
+  });
 }
 
 async function officialDocExcerpt(
   url: string,
   label: string,
-  relevant: RegExp,
-  fetchImpl: typeof fetch
+  relevant: RegExp | RegExp[],
+  fetchImpl: typeof fetch,
+  maxChars = 1200,
+  missing?: string[]
 ): Promise<FactSheetEntry[]> {
   const res = await fetchImpl(url, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT),
     headers: { "User-Agent": userAgentTag() },
+    cache: "no-store",
   });
   if (!res.ok) throw new Error(`${url} HTTP ${res.status}`);
-  const text = stripHtml(await res.text());
-  const sentences = text.split(/(?<=[.!?])\s+|\n+/).map((item) => item.trim()).filter(Boolean);
-  const excerpt = sentences.find((item) => relevant.test(item))?.slice(0, 500);
-  if (!excerpt) throw new Error(`${url} relevant excerpt not found`);
-  return [{ source: label, sourceUrl: url, fact: `${label}: ${excerpt}`, excerpt }];
+  const html = (await res.text())
+    .replace(/<!--[^]*?-->/g, "")
+    .replace(/<(script|style|nav|header|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+  const content = html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i)?.[1]
+    ?? html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1] ?? html;
+  const paragraphs = [...content.matchAll(/<(tr|p|li|pre)\b[^>]*>([\s\S]*?)<\/\1>/gi)]
+    .map((match) => stripHtml(match[2])).filter((text) => text.length >= 30);
+  const selected: string[] = [];
+  // Each selector in officialDocs is mandatory; partial receipts must not imply full coverage.
+  for (const pattern of Array.isArray(relevant) ? relevant : [relevant]) {
+    const paragraph = paragraphs.find((text) => pattern.test(text));
+    if (!paragraph) {
+      missing?.push(`${url} missing critical selector: ${pattern}`);
+    } else if (selected.includes(paragraph)) {
+      continue;
+    } else if ([...selected, paragraph].join("\n\n").length <= maxChars) {
+      selected.push(paragraph);
+    } else {
+      missing?.push(`${url} critical selector exceeds excerpt budget (${maxChars}): ${pattern}`);
+    }
+  }
+  if (!selected.length) {
+    if (missing) return [];
+    throw new Error(`${url} relevant excerpt not found`);
+  }
+  const excerpt = selected.join("\n\n");
+  return [{ source: label, sourceUrl: res.url || url, fact: excerpt, excerpt, retrievedAt: new Date().toISOString() }];
 }
 
 function stripHtml(value: string): string {
   return value
     .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
+    .replace(/<\/?(?:tr|th|td|p|li|pre|div|ul|ol)\b[^>]*>|<br\s*\/?\s*>/gi, " ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&(#x[0-9a-f]+|#\d+|nbsp|amp|quot|apos|lt|gt);/gi, (entity, code: string) => {
+      if (code.startsWith("#")) {
+        const point = code[1].toLowerCase() === "x" ? parseInt(code.slice(2), 16) : Number(code.slice(1));
+        return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+      }
+      return ({ nbsp: " ", amp: "&", quot: '"', apos: "'", lt: "<", gt: ">" } as Record<string, string>)[code.toLowerCase()] ?? entity;
+    })
     .replace(/\s+/g, " ")
     .trim();
 }

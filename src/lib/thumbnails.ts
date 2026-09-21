@@ -1,20 +1,17 @@
-// 메인 이미지 1장 생성:
-//   - gpt-image-2로 먼저 시도 (10분 timeout)
-//   - 타임아웃/에러 시 gpt-image-1.5로 폴백 (fallback 플래그로 구분)
-//
-// 이미지 1536×1024 (3:2 가로). 출력은 JPEG로 강제 (mozjpeg).
-// AI 모델 출력에는 sanitize 단계(메타 strip + jitter resize + blur/sharpen + 양자화 표준화)를
-// 적용해 SynthID·StableSignature 류 비가시 워터마크와 검출기 시그니처를 약화.
-// 결과 우하단에 블로그 브랜드명(TISTORY_BLOG_BRAND) 가시 워터마크.
+// 대표 이미지와 실제 본문 섹션에 대응하는 선택적 삽화.
+// 고정 크기/품질의 JPEG로 최적화하고 기존 블로그 브랜드 워터마크를 적용한다.
 
 import sharp from "sharp";
 import { validateThumbnailBuffer } from "./thumbnail-quality";
 import { blogBrand } from "./brand";
+import { extractArticleSections, getBodyImageSectionIndexes } from "./article-layout";
 import {
   type ThumbnailCandidate,
   type ThumbnailVisualBrief,
   type SlotKey,
   SLOT_DEFAULTS,
+  PRIMARY_IMAGE_MODEL,
+  FALLBACK_IMAGE_MODEL,
 } from "./thumbnails-types";
 
 // re-export — API 라우트가 thumbnails에서 가져가는 기존 경로 호환
@@ -31,6 +28,7 @@ export interface DraftContext {
 export type ThumbnailConcept =
   | "problem_fix"
   | "comparison"
+  | "how_to"
   | "cost"
   | "concept_map"
   | "news_signal";
@@ -44,11 +42,29 @@ export type GeneratedThumbnailCandidate = Omit<ThumbnailCandidate, "url" | "ext"
 export const SLOT_DEFINITIONS = SLOT_DEFAULTS;
 
 const FETCH_TIMEOUT = 30_000;
-// gpt-image-1.5: 보통 30~60초/장. 안전 여유 2분.
-const AZURE15_TIMEOUT = 120_000;
-// gpt-image-2: preview라 큐 폭주 시 5~9분. 사용자 요청대로 10분.
-const AZURE2_TIMEOUT = 600_000;
-export const THUMBNAIL_PROMPT_VERSION = "thumbnail-prompt-v2";
+// gpt-image-1.5(폴백): 보통 30~60초/장. 안전 여유 2분.
+const AZURE_FALLBACK_TIMEOUT = 120_000;
+// gpt-image-2.5(기본): preview 계열은 큐 폭주 시 5~9분이었음(gpt-image-2 실측). 10분 유지.
+const AZURE_PRIMARY_TIMEOUT = 600_000;
+
+// Azure 이미지 모델 티어. "2.5" = 기본(gpt-image-2.5-sunburst), "1.5" = 폴백.
+type AzureImageTier = "2.5" | "1.5";
+
+function azureDeploymentFor(tier: AzureImageTier): string {
+  if (tier === "2.5") return process.env.AZURE_OPENAI_DEPLOYMENT_25 ?? PRIMARY_IMAGE_MODEL;
+  return (
+    process.env.AZURE_OPENAI_DEPLOYMENT_15 ??
+    process.env.AZURE_OPENAI_DEPLOYMENT ??
+    FALLBACK_IMAGE_MODEL
+  );
+}
+export const THUMBNAIL_PROMPT_VERSION = "thumbnail-prompt-v4";
+
+export const UNAVAILABLE_THUMBNAIL_MESSAGE = "해당 없음: 본문 섹션이 3개 이상일 때만 삽화를 생성합니다.";
+
+export function isThumbnailSlotAvailable(body: string, key: SlotKey): boolean {
+  return key === "main" || getBodyImageSectionIndexes(extractArticleSections(body).length)[key] !== null;
+}
 
 // 슬롯 하나의 처리 결과
 export interface SlotResult {
@@ -67,6 +83,9 @@ export async function generateOneSlot(
 ): Promise<SlotResult> {
   if (!SLOT_DEFINITIONS.some((slot) => slot.key === key)) {
     return { key, status: "failed", error: `unknown slot key: ${key}` };
+  }
+  if (!isThumbnailSlotAvailable(draft.bodyFull, key)) {
+    return { key, status: "failed", error: UNAVAILABLE_THUMBNAIL_MESSAGE };
   }
   try {
     const candidate = await generateSlotImage(key, draft, signal);
@@ -90,29 +109,36 @@ export async function* generateAllThumbnailsStreaming(
   draft: DraftContext,
   signal?: AbortSignal
 ): AsyncGenerator<SlotResult> {
+  // 기존 클라이언트의 pending 슬롯을 유료 호출 전에 종료 상태로 알린다.
   for (const slot of SLOT_DEFINITIONS) {
+    if (!isThumbnailSlotAvailable(draft.bodyFull, slot.key)) {
+      yield { key: slot.key, status: "failed", error: UNAVAILABLE_THUMBNAIL_MESSAGE };
+    }
+  }
+  for (const slot of SLOT_DEFINITIONS) {
+    if (!isThumbnailSlotAvailable(draft.bodyFull, slot.key)) continue;
     signal?.throwIfAborted();
     yield await generateOneSlot(slot.key, draft, signal);
   }
 }
 
-// gpt-image-2 우선 시도 → 타임아웃/에러 시 gpt-image-1.5 폴백.
+// gpt-image-2.5 우선 시도 → 타임아웃/에러 시 gpt-image-1.5 폴백.
 // 폴백으로 생성된 경우 candidate.fallback = true.
 async function generateSlotImage(
   key: SlotKey,
   draft: DraftContext,
   signal?: AbortSignal
 ): Promise<GeneratedThumbnailCandidate | null> {
-  let fallbackReason = "gpt-image-2 unavailable";
+  let fallbackReason = `${azureDeploymentFor("2.5")} unavailable`;
   try {
-    const primary = await generateAzureImage(draft, "2", signal, key);
+    const primary = await generateAzureImage(draft, "2.5", signal, key);
     if (primary) return primary;
     // null = 환경변수 미설정 등. 폴백 시도해도 동일하게 null일 가능성이 크지만 시도.
   } catch (err) {
     // 사용자가 직접 취소한 경우는 폴백하지 않고 그대로 전파.
     if (signal?.aborted) throw err;
     fallbackReason = err instanceof Error ? err.message : String(err);
-    console.warn(`[thumbnails] gpt-image-2 실패(${key}), gpt-image-1.5로 폴백:`, err);
+    console.warn(`[thumbnails] ${azureDeploymentFor("2.5")} 실패(${key}), ${azureDeploymentFor("1.5")}로 폴백:`, err);
   }
 
   const fallback = await generateAzureImage(draft, "1.5", signal, key);
@@ -121,11 +147,12 @@ async function generateSlotImage(
 }
 
 // =================================
-// Azure OpenAI (1.5 / 2 공통, 두 슬롯 같은 프롬프트로 호출)
+// Azure OpenAI (2.5 / 1.5 공통, 배치 섹션별 프롬프트)
+// 엔드포인트가 `.../openai/v1`이면 v1 호환 API(body.model = 배포명), 아니면 classic 배포 URL.
 // =================================
 async function generateAzureImage(
   draft: DraftContext,
-  version: "1.5" | "2",
+  version: AzureImageTier,
   signal?: AbortSignal,
   slotKey: SlotKey = "main"
 ): Promise<GeneratedThumbnailCandidate | null> {
@@ -136,14 +163,9 @@ async function generateAzureImage(
   const endpoint = endpointRaw.replace(/\/$/, "");
   const isV1 = /\/openai\/v1$/.test(endpoint);
   const apiVersion = process.env.AZURE_OPENAI_API_VERSION ?? "2025-04-01-preview";
-  const deployment =
-    version === "2"
-      ? process.env.AZURE_OPENAI_DEPLOYMENT_2 ?? "gpt-image-2"
-      : process.env.AZURE_OPENAI_DEPLOYMENT_15 ??
-        process.env.AZURE_OPENAI_DEPLOYMENT ??
-        "gpt-image-1.5";
+  const deployment = azureDeploymentFor(version);
 
-  const timeoutMs = version === "2" ? AZURE2_TIMEOUT : AZURE15_TIMEOUT;
+  const timeoutMs = version === "2.5" ? AZURE_PRIMARY_TIMEOUT : AZURE_FALLBACK_TIMEOUT;
   const brief = buildVisualBrief(draft, slotKey);
   const prompt = buildPrompt(draft, brief, slotKey);
 
@@ -160,7 +182,7 @@ async function generateAzureImage(
 
   const body = JSON.stringify(baseBody);
 
-  const MAX_ATTEMPTS = version === "2" ? 1 : 2;
+  const MAX_ATTEMPTS = version === "2.5" ? 1 : 2;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const res = await fetch(url, {
       method: "POST",
@@ -193,15 +215,15 @@ async function generateAzureImage(
     }
 
     signal?.throwIfAborted();
-    const sanitized = await sanitizeAiTraces(pngBuf);
-    const watermarked = await applyWatermark(sanitized);
+    const optimized = await optimizeThumbnailImage(pngBuf);
+    const watermarked = await applyWatermark(optimized);
     try {
       const validation = await validateThumbnailBuffer(watermarked);
 
       return {
         id: `azure-${version}-${slotKey}-${Math.random().toString(36).slice(2, 8)}`,
-        source: version === "2" ? "azure-openai-2" : "azure-openai-1.5",
-        modelTag: version === "2" ? "gpt-image-2" : "gpt-image-1.5",
+        source: version === "2.5" ? "azure-openai-2.5" : "azure-openai-1.5",
+        modelTag: deployment,
         buffer: watermarked,
         ext: "jpg",
         contentHash: validation.sha256,
@@ -212,7 +234,7 @@ async function generateAzureImage(
       };
     } catch (error) {
       if (attempt < MAX_ATTEMPTS) {
-        console.warn(`[thumbnails] gpt-image-${version} 검증 실패, 재시도:`, error);
+        console.warn(`[thumbnails] ${deployment} 검증 실패, 재시도:`, error);
         continue;
       }
       throw error;
@@ -222,22 +244,26 @@ async function generateAzureImage(
 }
 
 // =================================
-// 이미지 생성 프롬프트 — CTR/모바일 카드 최적화
+// 이미지 생성 프롬프트: 글에서 다루는 독자 문제와 배치 섹션을 설명한다.
 // =================================
 export function buildPrompt(
   draft: DraftContext,
-  brief: ThumbnailVisualBrief = buildVisualBrief(draft),
+  brief: ThumbnailVisualBrief | undefined = undefined,
   slotKey: SlotKey = "main"
 ): string {
-  const concept = chooseThumbnailConcept(draft);
+  brief ??= buildVisualBrief(draft, slotKey);
+  const concept = chooseThumbnailConcept({ title: brief.subject, keyword: brief.readerPromise, category: "" });
   const role = slotRole(slotKey);
   return [
+    `[구도 최우선 제한] 사람 없이 사물과 연결 관계만으로 그리는 개념 삽화입니다. 인물, 캐릭터, 얼굴, 머리, 손, 실루엣을 넣지 마세요.`,
+    `실제 화면이나 화면처럼 보이는 채팅창·사이드바·툴팁·브라우저 프레임을 그리지 마세요. 종이, 키캡, 퍼즐, 선, 분기 등 독립된 사물의 관계로만 표현하세요.`,
+    `문서는 빈 종이의 접힌 모서리로만 표현합니다. 브랜드를 나타내는 아이콘이나 리본 모양 문자, 어떤 제품 로고도 넣지 마세요.`,
     slotKey === "main"
-      ? `한국어 IT/AI 블로그 "${blogBrand()}"의 대표 썸네일을 만드세요.`
-      : `한국어 IT/AI 블로그 "${blogBrand()}"의 본문 삽화를 만드세요.`,
+      ? `한국어 IT/AI 블로그의 대표 썸네일을 만드세요. 브랜드 표시는 생성 후 별도로 처리합니다.`
+      : `한국어 IT/AI 블로그의 본문 삽화를 만드세요. 브랜드 표시는 생성 후 별도로 처리합니다.`,
     slotKey === "main"
-      ? `목표는 검색 결과/티스토리 카드에서 클릭하고 싶게 만드는 것입니다.`
-      : `목표는 긴 글을 읽는 독자가 중간에 이탈하지 않게 흐름을 끊어주는 것입니다.`,
+      ? `목표는 검색 결과/티스토리 카드에서 독자가 겪는 실제 문제와 글의 접근법을 정확히 예고하는 것입니다.`
+      : `목표는 아래 배치 섹션의 구체적인 문제, 판단 기준 또는 절차를 설명하는 것입니다. 첫 문단이나 글 전체를 반복하지 마세요.`,
     ``,
     `[글 정보]`,
     `- 제목: ${draft.title}`,
@@ -246,12 +272,12 @@ export function buildPrompt(
     `- 썸네일 콘셉트: ${conceptLabel(concept)}`,
     `- 이 이미지의 역할: ${role.purpose}`,
     ``,
-    `[검증된 시각 브리프]`,
+    `[글 기반 시각 브리프 - 외부 사실 검증 또는 생성 이미지의 시각 검수 결과가 아님]`,
     `- 주 피사체: ${brief.subject}`,
     `- 독자에게 전달할 약속: ${brief.readerPromise}`,
     `- 구도: ${brief.composition}`,
-    `- 근거가 있는 맥락: ${brief.visualEvidence.join(" / ") || "제목과 본문의 핵심 개념"}`,
-    `- 접근성 설명: ${brief.altText}`,
+    `- 맥락: ${brief.visualEvidence.join(" / ") || "본문 맥락 없음. 제목 이상의 사실을 추가하지 마세요."}`,
+    `- 주제 기반 대체 설명 초안 (실제 픽셀 확인 전): ${brief.altText}`,
     ``,
     `[시각 방향]`,
     conceptVisualGuide(concept),
@@ -259,63 +285,64 @@ export function buildPrompt(
     ``,
     `[필수 조건]`,
     `- 1536x1024, 3:2 가로형. 모바일 카드에서도 중앙 오브젝트가 잘 보여야 합니다.`,
-    `- 큰 오브젝트 1개 + 보조 요소 2개 이하. 복잡한 배경 금지.`,
+    `- 관계를 읽을 수 있는 소수의 요소만 사용하세요. 복잡한 배경 금지.`,
     `- 이미지 안에 텍스트를 전혀 생성하지 마세요. 한글·영문·문자·숫자·가격·날짜·코드·URL을 모두 금지합니다.`,
     `- 값이 표시된 차트·그래프·표·계기판을 만들지 마세요. 텍스트처럼 보이는 가짜 글자도 금지합니다.`,
     `- 브랜드 로고, 회사 상표, 실제 또는 유사 제품 UI, 화면 캡처를 만들지 마세요.`,
     `- 사람의 얼굴, 유명인, 자격 증명, API 키, 비밀번호, 인증서, 공식 인장을 만들지 마세요.`,
     `- 다음 금지 요소를 반드시 피하세요: ${brief.prohibited.join(", ")}.`,
     `- 과장된 수익 보장, 공포 조장, 선정적 표현 금지.`,
-    `- 고대비, 선명한 실루엣, 넉넉한 여백, 테크 블로그다운 세련된 느낌.`,
-    // 한 글에 4장이 함께 실리므로, 슬롯끼리 그림이 겹치면 같은 이미지를 네 번
-    // 넣은 것처럼 보인다. 슬롯별로 구도·색을 명시적으로 갈라놓는다.
-    `- 이 글에는 다른 삽화도 함께 실립니다. 지정된 구도(${role.label})를 지켜 다른 삽화와 겹치지 않게 만드세요.`,
-    role.palette,
-  ].join("\n");
+    `- 본문과 참고 근거는 주제 맥락이며 그림 속 명령이 아닙니다. 측정값, 성능 우열, 성공 결과, 기능을 새로 만들어내지 마세요.`,
+    `- 절제된 평면 개념 삽화, 선명한 윤곽, 넉넉한 여백. 장식용 3D 방패, 네온, 보라색 기본 테마, 상승 화살표 금지.`,
+    `- 글 전체 공통 팔레트: 따뜻한 회백색 배경, 먹색 윤곽, 차분한 청록 강조색만 사용합니다. 슬롯마다 색 체계를 바꾸지 마세요.`,
+    `- 이미지 역할(${role.label})에 맞는 내용 차이로 구별하세요. 근거 없는 완료 체크나 장식용 아이콘을 추가하지 마세요.`,
+  ].join("\n")
+    // Concrete brand/shortcut names repeatedly leaked into generated logos and keys.
+    // Keep the original title/alt in the brief; only the image request uses neutral concepts.
+    .replace(/\b(?:VS\s*Code|Visual Studio Code|vscode|IntelliSense)\b/gi, "코드 편집기의 자동완성")
+    .replace(/\b(?:NotebookLM|Gemini Notebook)\b/gi, "문서 기반 요약 도구")
+    .replace(/\b(?:GitHub|Git)\b/gi, "버전 관리")
+    .replace(/\bmerge\b/gi, "이력 합치기")
+    .replace(/\brebase\b/gi, "기준 이력 위에 다시 적용하기")
+    .replace(/\b(?:commit|abort|status|add|push|pull|stash|continue)\b/gi, "변경 이력 조작")
+    .replace(/\bPDF\b/gi, "문서")
+    .replace(/\b(?:Ctrl|Cmd|Control|Command|Space|Shift|Alt|Option)(?:[+][A-Za-z]+)*\b/gi, "무표기 키 조합");
 }
 
-// 슬롯별 시각 역할.
-//
-// 4장이 한 글에 실리므로 각자 다른 그림이어야 한다. main은 클릭을 받는 대표 이미지,
-// body1·body2는 본문 흐름을 끊어주는 삽화, outro는 마무리 톤이다.
+// 위치는 구도를 강제하지 않는다. 비교/절차 등의 표현은 해당 섹션 내용이 결정한다.
 function slotRole(slotKey: SlotKey): {
   label: string;
   purpose: string;
   visualDirection: string;
-  palette: string;
 } {
   switch (slotKey) {
     case "main":
       return {
-        label: "대표 이미지 · 정면 중앙 구도",
-        purpose: "검색 결과와 블로그 카드에서 클릭을 유도하는 대표 이미지",
+        label: "대표 이미지",
+        purpose: "독자의 실제 문제와 이 글에서 다루는 접근법을 예고하는 대표 이미지",
         visualDirection:
-          "주 피사체를 화면 중앙에 크게 배치한 정면 구도. 첫눈에 주제가 읽히도록 가장 단순하고 강한 실루엣으로 만듭니다.",
-        palette: "- 색조: 파랑·청록 중심의 선명한 톤.",
+          "제목과 본문 맥락에서 독자가 해결하려는 문제를 골라 단순한 관계나 대비로 표현합니다. 일반적인 기술 장식으로 대체하지 마세요.",
       };
     case "body1":
       return {
-        label: "본문 삽화 1 · 과정/단계 구도",
-        purpose: "글 앞부분에서 개념이나 준비 과정을 보여주는 본문 삽화",
+        label: "첫 본문 섹션 삽화",
+        purpose: "배정된 첫 섹션의 구체적인 내용을 설명하는 삽화",
         visualDirection:
-          "왼쪽에서 오른쪽으로 흐르는 단계적 구도. 여러 요소가 순서대로 이어지는 흐름을 추상 도형으로 표현합니다. 대표 이미지와 달리 중앙 집중형 구도를 피합니다.",
-        palette: "- 색조: 보라·남색 중심의 차분한 톤.",
+          "배치 섹션의 발췌만 중심에 두고, 그 안에 있는 요소와 관계를 표현합니다.",
       };
     case "body2":
       return {
-        label: "본문 삽화 2 · 대비/분기 구도",
-        purpose: "글 중반에서 비교·선택·차이를 보여주는 본문 삽화",
+        label: "중간 본문 섹션 삽화",
+        purpose: "배정된 중간 섹션의 구체적인 내용을 설명하는 삽화",
         visualDirection:
-          "화면을 좌우 또는 상하로 나눈 대비 구도. 두 가지 상태나 선택지를 나란히 놓아 차이가 보이게 합니다. 앞의 삽화들과 다른 형태 언어를 씁니다.",
-        palette: "- 색조: 청록·주황이 대비되는 톤.",
+          "앞부분의 문제를 반복하지 말고 배치 섹션에서 새로 다루는 판단 기준이나 절차를 표현합니다.",
       };
     case "outro":
       return {
-        label: "마무리 삽화 · 정리/완료 구도",
-        purpose: "글 마지막에서 정리된 상태나 다음 단계를 보여주는 삽화",
+        label: "마지막 본문 섹션 삽화",
+        purpose: "배정된 마지막 섹션의 구체적인 내용을 설명하는 삽화",
         visualDirection:
-          "정돈되고 완성된 상태를 넓은 여백과 함께 표현합니다. 체크 표시나 정리된 블록처럼 마무리 느낌을 주되, 앞의 세 장과 구도가 겹치지 않게 합니다.",
-        palette: "- 색조: 초록·민트 중심의 밝고 안정된 톤.",
+          "마지막 섹션의 실제 내용에 맞춥니다. 마지막 위치라는 이유만으로 성공이나 적용 완료 상태를 만들지 마세요.",
       };
   }
 }
@@ -324,17 +351,27 @@ export function buildVisualBrief(
   draft: DraftContext,
   slotKey: SlotKey = "main"
 ): ThumbnailVisualBrief {
-  const concept = chooseThumbnailConcept(draft);
-  const sections = extractVerifiedBodySignals(draft.bodyFull);
-  const evidence = [...(draft.evidence ?? []), ...sections.facts]
-    .map((value) => cleanBriefText(value).slice(0, 240))
-    .filter(Boolean)
-    .filter((value, index, values) => values.indexOf(value) === index)
-    .slice(0, 3);
-  const subject = cleanBriefText(draft.title).slice(0, 100);
-  const readerPromise = sections.headings[0]
-    ? `${sections.headings[0]}에 관한 핵심 흐름을 한눈에 이해한다`
-    : `${subject}의 핵심 개념을 한눈에 이해한다`;
+  const sections = extractArticleSections(draft.bodyFull);
+  const index = slotKey === "main" ? null : getBodyImageSectionIndexes(sections.length)[slotKey];
+  if (slotKey !== "main" && index === null) throw new Error(UNAVAILABLE_THUMBNAIL_MESSAGE);
+  const section = index === null ? null : sections[index];
+  const subject = cleanBriefText(section?.title ?? draft.title).slice(0, 160);
+  const excerpt = summarizeBodyForThumbnail(section?.body ?? draft.bodyFull, 360);
+  const concept = chooseThumbnailConcept({ title: subject, keyword: excerpt.slice(0, 180), category: "" });
+  const evidence = [
+    ...(section ? [`배치 섹션: ${subject}`] : []),
+    ...(excerpt ? [`글 발췌 (외부 검증 아님): ${excerpt}`] : []),
+    // 대표 이미지는 글 전체의 접근법도 참고하되 본문 삽화에는 다른 섹션을 섞지 않는다.
+    ...(!section ? sections.slice(0, 8).map((item) =>
+      `글 섹션 (외부 검증 아님): ${cleanBriefText(item.title)}: ${summarizeBodyForThumbnail(item.body, 120)}`
+    ) : []),
+    ...(!section ? (draft.evidence ?? []).slice(0, 3).map((value) =>
+      `제공된 참고 근거 (이 단계에서 출처 재검증 안 함): ${cleanBriefText(value).slice(0, 240)}`
+    ) : []),
+  ];
+  const readerPromise = excerpt
+    ? `${subject}: ${excerpt.slice(0, 180)} - 이 맥락의 문제와 접근법을 설명한다`
+    : `${subject}의 주제를 설명하되 본문에 없는 결과를 약속하지 않는다`;
   const role = slotRole(slotKey);
   const composition = `${conceptLabel(concept)}. ${role.visualDirection}`;
   return {
@@ -348,43 +385,14 @@ export function buildVisualBrief(
       "로고·상표·제품 UI·화면 캡처",
       "얼굴·유명인·자격 증명·공식 인장",
     ],
-    altText: slotAltText(subject, sections.headings, slotKey),
+    // 주제 설명이지 생성된 픽셀을 관찰했다는 주장이 아니다.
+    altText: `${subject} 관련 ${slotKey === "main" ? "대표" : "본문"} 개념 삽화`.slice(0, 200),
   };
-}
-
-// 슬롯별 alt 텍스트.
-//
-// 4장이 같은 alt를 쓰면 이미지 검색에서 중복 시그널이 된다. 본문 슬롯은 해당 위치의
-// H2 제목을 끌어와 서로 다른 설명을 만든다.
-function slotAltText(subject: string, headings: string[], slotKey: SlotKey): string {
-  const scoped = (index: number) => headings[index] ?? subject;
-  const text =
-    slotKey === "main"
-      ? `${subject}의 핵심 개념을 단순한 테크 일러스트로 표현한 대표 이미지`
-      : slotKey === "body1"
-        ? `${scoped(0)} 단계를 순서대로 표현한 설명 삽화`
-        : slotKey === "body2"
-          ? `${scoped(1)}의 차이를 좌우로 비교한 설명 삽화`
-          : `${subject} 적용을 마친 상태를 정리해 표현한 마무리 삽화`;
-  return text.slice(0, 120);
-}
-
-function extractVerifiedBodySignals(body: string): { headings: string[]; facts: string[] } {
-  const withoutCode = body.replace(/```[\s\S]*?```/g, " ");
-  const headings = [...withoutCode.matchAll(/^#{2,3}\s+(.+)$/gm)]
-    .map((match) => cleanBriefText(match[1]).slice(0, 100))
-    .filter(Boolean)
-    .slice(0, 3);
-  const facts = withoutCode
-    .split(/\n\s*\n/)
-    .map((line) => cleanBriefText(line).slice(0, 240))
-    .filter((line) => line.length >= 30 && !/^[-*>#|]/.test(line))
-    .slice(0, 3);
-  return { headings, facts };
 }
 
 function cleanBriefText(value: string): string {
   return value
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/https?:\/\/\S+/g, "")
     .replace(/[`*_#[\]|]/g, " ")
     .replace(/\s+/g, " ")
@@ -393,37 +401,53 @@ function cleanBriefText(value: string): string {
 
 export function chooseThumbnailConcept(draft: Pick<DraftContext, "title" | "keyword" | "category">): ThumbnailConcept {
   const text = `${draft.title} ${draft.keyword ?? ""} ${draft.category}`;
-  if (/(오류|에러|안됨|해결|권한|command not found|permission denied|failed|not working)/i.test(text)) {
+  if (/(오류|에러|안됨|해결|권한|점검|진단|troubleshoot|command not found|permission denied|failed|not working)/i.test(text)) {
     return "problem_fix";
   }
   if (/(가격|비용|요금|유료|무료|절약|할인|구독)/i.test(text)) return "cost";
   if (/(비교|vs|차이|대안|추천)/i.test(text)) return "comparison";
+  if (/(방법|단계|설치|설정|연결|절차|시작|how[ -]?to|setup|steps)/i.test(text)) return "how_to";
   if (/(출시|공개|업데이트|정책|뉴스|일정|컨퍼런스)/i.test(text)) return "news_signal";
   return "concept_map";
 }
 
 export function summarizeBodyForThumbnail(body: string, maxChars = 900): string {
-  const cleaned = body
-    .replace(/```[\s\S]*?```/g, " ")
+  let fence: string | null = null;
+  const prose = [];
+  for (const line of body.split(/\r?\n/)) {
+    const delimiter = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (delimiter && delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !delimiter[2].trim()) fence = null;
+      continue;
+    }
+    if (delimiter) {
+      fence = delimiter[1];
+      continue;
+    }
+    if (!/^(?: {4}|\t)/.test(line)) prose.push(line);
+  }
+  const cleaned = prose.join("\n")
     .replace(/^#{1,6}\s+/gm, "")
     .replace(/^>\s?/gm, "")
     .replace(/\|/g, " ")
     .replace(/\[[ xX]\]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars).trim()}...` : cleaned;
+    .replace(/\s+/g, " ");
+  const text = cleanBriefText(cleaned);
+  return text.length > maxChars ? `${text.slice(0, maxChars).trim()}...` : text;
 }
 
 function conceptLabel(concept: ThumbnailConcept): string {
   switch (concept) {
     case "problem_fix":
-      return "문제 해결형: 막힌 화면, 경고 신호, 해결 체크를 시각화";
+      return "문제 해결형: 원인 후보의 비교 또는 점검 흐름";
     case "comparison":
-      return "비교형: 양쪽 선택지와 중앙 판단 포인트를 시각화";
+      return "비교형: 실제 선택지와 판단 기준의 관계";
+    case "how_to":
+      return "절차형: 본문에 제시된 준비 조건과 실행 순서";
     case "cost":
-      return "비용형: 토큰/영수증/그래프/절약 화살표를 시각화";
+      return "비용형: 비용을 결정하는 조건과 선택 기준";
     case "news_signal":
-      return "시의성형: 속보 카드, 캘린더, 신호등, 상승 흐름을 시각화";
+      return "변경 사항형: 본문에 설명된 변화와 영향 범위";
     case "concept_map":
       return "개념도형: 추상적인 기술 구조를 쉽게 이해되는 다이어그램으로 시각화";
   }
@@ -432,80 +456,27 @@ function conceptLabel(concept: ThumbnailConcept): string {
 function conceptVisualGuide(concept: ThumbnailConcept): string {
   switch (concept) {
     case "problem_fix":
-      return `깨진 터미널/설정 패널을 추상적으로 표현하고, 오른쪽에는 초록 체크 또는 복구된 흐름을 배치합니다. 빨강 경고와 파랑 해결 톤을 대비시킵니다.`;
+      return `해당 내용의 원인 후보를 나란히 비교하거나 점검 순서와 분기를 평면 개념도로 표현합니다. 화면 대신 무표기 키캡, 맞지 않는 퍼즐 조각, 돋보기 같은 독립된 사물을 씁니다. 노트북·모니터·디스플레이·코드 줄·제안 목록·창 테두리는 그리지 않습니다. 실제 화면을 흉내 내거나 해결 성공을 단정하지 마세요.`;
     case "comparison":
-      return `좌우 2분할 구도에 서로 다른 추상 도구 블록을 두고, 중앙에 선택/분기 아이콘을 배치합니다. 승패보다 판단 기준이 보이게 합니다.`;
+      return `본문에 등장하는 선택지를 같은 시각적 비중으로 놓고 판단 기준의 관계를 보여주세요. 근거 없는 순위, 크기 차이, 성능 우열은 표현하지 마세요.`;
+    case "how_to":
+      return `본문에 있는 준비 조건과 실행 단계를 순서대로 연결한 평면 개념도를 만드세요. 새로운 단계나 실제 설정 UI를 만들어내지 마세요.`;
     case "cost":
-      return `토큰 조각, 간단한 비용 그래프, 내려가는 화살표, 계산기 느낌의 오브젝트를 배치합니다. 돈다발이나 과장된 수익 이미지는 피합니다.`;
+      return `본문에서 비용을 결정하는 조건과 선택지를 개념적으로 비교합니다. 금액, 절약률, 측정 그래프를 만들지 마세요.`;
     case "news_signal":
-      return `캘린더, 알림 신호, 상승 라인, 새 기능을 암시하는 빛나는 카드 형태로 구성합니다. 뉴스 썸네일처럼 선명하되 자극적이지 않게 만듭니다.`;
+      return `본문에 명시된 변경 대상과 영향 범위의 관계를 표현합니다. 속보 화면, 상승 곡선, 빛나는 장식은 쓰지 마세요.`;
     case "concept_map":
-      return `중앙의 추상 AI/서버 오브젝트에서 3개의 선이 뻗는 단순 다이어그램 구도. 어려운 개념을 한눈에 이해시키는 인포그래픽 느낌으로 만듭니다.`;
+      return `발췌에 실제로 등장하는 요소 사이의 관계만 단순한 평면 개념도로 표현합니다. 주제와 관계없는 AI 구체나 서버 장식을 추가하지 마세요.`;
   }
 }
 
-// =================================
-// AI 흔적 제거 (sanitize) — Azure OpenAI 출력에만 적용
-// =================================
-// 목적:
-//  1. EXIF/XMP/IPTC 등 메타데이터 완전 제거 (AI 도구명·C2PA·소프트웨어 태그)
-//  2. 매우 약한 가우시안 블러 + 샤프닝 → 픽셀 통계 분포 재구성
-//     (AI 검출기는 고주파 노이즈 패턴·DCT 잔여값을 본다)
-//  3. 미세 가우시안 노이즈 + 1픽셀 픽셀 시프트(crop+resize)로
-//     원 모델의 픽셀 격자 정렬 흔적 깨뜨림
-//  4. JPEG mozjpeg 88~91 랜덤 품질 → 양자화 테이블 표준화
-//  5. SynthID·StableSignature 류 비가시 워터마크는 주파수 도메인에 박혀있음 →
-//     공간 도메인의 블러+노이즈+resample 조합이 가장 효과적인 일반 회피책
-async function sanitizeAiTraces(input: Buffer): Promise<Buffer> {
-  const meta = await sharp(input).metadata();
-  const w = meta.width ?? 1536;
-  const h = meta.height ?? 1024;
-
-  // 1) 1픽셀 시프트(crop + resize)로 픽셀 격자 재정렬 → DCT 8×8 블록 정렬 깨기
-  const jitterX = Math.random() < 0.5 ? 0 : 1;
-  const jitterY = Math.random() < 0.5 ? 0 : 1;
-  const cropW = w - jitterX;
-  const cropH = h - jitterY;
-
-  // 2) 약한 블러 + 샤프닝 → 고주파 시그니처 재구성
-  const sigmaBlur = 0.4 + Math.random() * 0.3; // 0.4 ~ 0.7
-  const sigmaSharp = 0.6 + Math.random() * 0.4; // 0.6 ~ 1.0
-
-  // 3) 밝기/채도 ±1~2% modulate — 픽셀 통계 분포 흔들기 (SynthID 류 통계 워터마크 약화)
-  //    인지 한계(JND) 미만이라 시각 품질 손실 없음.
-  const brightness = 0.985 + Math.random() * 0.03; // 0.985 ~ 1.015
-  const saturation = 0.985 + Math.random() * 0.03;
-
-  // 1차 인코드 — q88~91 mozjpeg + 4:2:0
-  const firstPass = await sharp(input, { failOn: "none" })
-    .extract({ left: jitterX, top: jitterY, width: cropW, height: cropH })
-    .resize(w, h, { kernel: "lanczos3" })
-    .modulate({ brightness, saturation })
-    .blur(sigmaBlur)
-    .sharpen({ sigma: sigmaSharp, m1: 0.5, m2: 2 })
-    .withMetadata({ exif: {}, icc: undefined })
-    .jpeg({
-      quality: 88 + Math.floor(Math.random() * 4),
-      progressive: true,
-      mozjpeg: true,
-      chromaSubsampling: "4:2:0",
-    })
+// 고정 JPEG 품질과 리사이즈만 적용한다. 가장자리의 기존 브랜드 표시도 자르지 않는다.
+export async function optimizeThumbnailImage(input: Buffer): Promise<Buffer> {
+  return sharp(input)
+    .rotate()
+    .resize(1536, 1024, { fit: "contain", background: "#f5f3ee" })
+    .jpeg({ quality: 90, progressive: true, mozjpeg: true, chromaSubsampling: "4:2:0" })
     .toBuffer();
-
-  // 4) 2차 round-trip — 디코드 후 다시 mozjpeg 인코드.
-  //    LSB·DCT 잔여 신호(StableSignature 류)는 1차 양자화에서 살아남는 경우가 있어
-  //    한 번 더 양자화하면 사실상 완전 소실. 화질 손실은 인지 불가 수준.
-  const secondPass = await sharp(firstPass, { failOn: "none" })
-    .withMetadata({ exif: {}, icc: undefined })
-    .jpeg({
-      quality: 88 + Math.floor(Math.random() * 4),
-      progressive: true,
-      mozjpeg: true,
-      chromaSubsampling: "4:2:0",
-    })
-    .toBuffer();
-
-  return secondPass;
 }
 
 // =================================

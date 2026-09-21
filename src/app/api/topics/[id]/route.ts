@@ -99,21 +99,24 @@ export async function DELETE(_req: Request, { params }: { params: Promise<{ id: 
       { status: 409 }
     );
   }
-  // has_post_history는 발행 "시도" 시점에 세워지고 취소돼도 내려가지 않으므로
-  // 삭제 판정에 쓰지 않는다. 티스토리에 실제로 남아 있는 글(발행됨 또는 취소되지 않은
-  // 예약글)과 진행 중인 발행 작업만 삭제를 막는다.
+  // Preserve remote drafts and unresolved effects even when local posts were cancelled.
   const remote = conn
     .prepare(
       `SELECT
          (SELECT COUNT(*) FROM posts p JOIN drafts d ON d.id = p.draft_id
            WHERE d.topic_id = ?
              AND (p.published_at IS NOT NULL OR p.cancelled_at IS NULL)) AS live_posts,
+         (SELECT COUNT(*) FROM drafts d WHERE d.topic_id = ? AND d.tistory_draft_sequence IS NOT NULL) AS remote_drafts,
+         (SELECT COUNT(*) FROM rewrite_apply_attempts ra JOIN posts p ON p.tistory_url = ra.page
+            JOIN drafts d ON d.id = p.draft_id WHERE d.topic_id = ?
+              AND ra.state IN ('prepared', 'submitting', 'uncertain')) AS rewrites,
          (SELECT COUNT(*) FROM publish_job_items pji
            WHERE pji.topic_id = ?
-             AND pji.status IN ('pending', 'running', 'submitting', 'uncertain')) AS in_flight`
+             AND (pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+               OR (pji.mode = 'draft' AND pji.status = 'scheduled' AND pji.handoff_at IS NULL))) AS in_flight`
     )
-    .get(topicId, topicId) as { live_posts: number; in_flight: number };
-  if (remote.in_flight > 0) {
+    .get(topicId, topicId, topicId, topicId) as { live_posts: number; remote_drafts: number; rewrites: number; in_flight: number };
+  if (remote.in_flight > 0 || remote.rewrites > 0 || remote.remote_drafts > 0) {
     return NextResponse.json(
       {
         error: "topic_publish_in_flight",
@@ -147,9 +150,18 @@ export async function DELETE(_req: Request, { params }: { params: Promise<{ id: 
               AND (p.published_at IS NOT NULL OR p.cancelled_at IS NULL)
          )
          AND NOT EXISTS (
+           SELECT 1 FROM drafts d WHERE d.topic_id = topics.id AND d.tistory_draft_sequence IS NOT NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM rewrite_apply_attempts ra JOIN posts p ON p.tistory_url = ra.page
+             JOIN drafts d ON d.id = p.draft_id WHERE d.topic_id = topics.id
+               AND ra.state IN ('prepared', 'submitting', 'uncertain')
+         )
+         AND NOT EXISTS (
            SELECT 1 FROM publish_job_items pji
             WHERE pji.topic_id = topics.id
-              AND pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+              AND (pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+                OR (pji.mode = 'draft' AND pji.status = 'scheduled' AND pji.handoff_at IS NULL))
          )`
     )
     .run(topicId, ...DELETABLE_TOPIC_STATUSES);

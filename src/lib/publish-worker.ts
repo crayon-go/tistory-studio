@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { withBodyImageSlots, type BodyImageSlot } from "./article-layout";
 import { db } from "./db";
 import { upsertExperimentSnapshot } from "./experiment-log";
 import { getJob } from "./jobs";
@@ -144,15 +145,20 @@ async function handlePublishJob(
         });
       };
       if (draftMode) {
-        // 임시저장은 티스토리에 '발행'을 등록하지 않는다 → 외부 효과 fence도, posts 행도
-        // 만들지 않는다. 실패하면 그냥 다시 시도하면 되고, 성공하면 사람의 발행을 기다린다.
+        // Draft saving is a remote write too, but must not create a posts intent.
         const result = await dependencies.saveDraft({
           ...snapshot,
           bodyImages: verifiedBodyImages,
           scheduledAt: new Date(snapshot.scheduledAt),
           signal: uploadController.signal,
+          onSubmissionStart: () => {
+            uploadController.signal.throwIfAborted();
+            createSubmissionFence(conn, context, item);
+            fenced = true;
+          },
           onProgress,
         });
+        if (!fenced) throw new Error("임시저장 의도 기록 없이 티스토리 작업이 완료되었습니다.");
         confirmDraftSaved(conn, context, item, result);
       } else {
         const result = await dependencies.upload({
@@ -178,7 +184,7 @@ async function handlePublishJob(
       // 않은 것이 확실하다. fence를 찍었더라도 uncertain(사람 확인 필요)이 아니라
       // 명확한 failed로 처리하고 fence를 되돌린다. 한도 초과는 남은 항목도 모두
       // 같은 이유로 실패하므로 배치를 중단한다.
-      if (error instanceof TistoryPublishError && error.rejected) {
+      if (error instanceof TistoryPublishError && error.rejected && !(draftMode && fenced)) {
         markRejected(conn, context, item, postId, error);
         cancelRemaining(conn, context.job.id, "발행 거부(한도 초과 등) 이후 중단");
         failed++;
@@ -188,7 +194,7 @@ async function handlePublishJob(
         markUncertain(conn, context, item, postId, message);
         cancelRemaining(conn, context.job.id, "확인이 필요한 발행 이후 중단");
         throw new NonRetryableJobError(
-          `최종 발행 요청 후 결과를 확인하지 못했습니다: ${message}`
+          `${draftMode ? "임시저장" : "최종 발행"} 요청 후 결과를 확인하지 못했습니다: ${message}`
         );
       }
       if (context.signal.aborted || uploadController.signal.aborted) {
@@ -230,27 +236,38 @@ function interruptibleDelay(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 function recoverInterruptedItem(conn: Database.Database, context: JobHandlerContext) {
+  if (!conn.prepare("SELECT 1 FROM jobs WHERE id = ? AND status = 'running' AND lease_token = ?")
+    .get(context.job.id, context.job.lease_token)) {
+    throw new NonRetryableJobError("publish job lease was lost");
+  }
   const submitting = conn.prepare(
     `SELECT id, post_id FROM publish_job_items
-     WHERE job_id = ? AND status = 'submitting' ORDER BY position LIMIT 1`
-  ).get(context.job.id) as { id: number; post_id: number | null } | undefined;
-  if (submitting) {
+     WHERE job_id = ? AND (status = 'submitting' OR (status = 'running' AND post_id IS NOT NULL))`
+  ).all(context.job.id) as { id: number; post_id: number | null }[];
+  if (submitting.length > 0) {
     conn.transaction(() => {
-      conn.prepare(
-        `UPDATE publish_job_items SET status = 'uncertain', step = '결과 확인 필요', progress = 100,
-                error = COALESCE(error, '제출 중 worker lease가 종료되었습니다.'),
-                finished_at = datetime('now'), updated_at = datetime('now')
-         WHERE id = ? AND status = 'submitting'`
-      ).run(submitting.id);
-      if (submitting.post_id !== null) {
+      for (const item of submitting) {
         conn.prepare(
-          `UPDATE posts SET schedule_verification_detail = 'uncertain: worker lease expired during submission'
-           WHERE id = ? AND cancelled_at IS NULL`
-        ).run(submitting.post_id);
+          `UPDATE publish_job_items SET status = 'uncertain', step = '결과 확인 필요', progress = 100,
+                  error = COALESCE(error, '제출 중 worker lease가 종료되었습니다.'),
+                  finished_at = datetime('now'), updated_at = datetime('now')
+           WHERE id = ? AND status IN ('submitting', 'running')`
+        ).run(item.id);
+        if (item.post_id !== null) {
+          conn.prepare(
+            `UPDATE posts SET schedule_verification_detail = 'uncertain: worker lease expired during submission'
+             WHERE id = ? AND cancelled_at IS NULL`
+          ).run(item.post_id);
+        }
       }
       cancelRemaining(conn, context.job.id, "이전 제출 결과 확인 필요");
     })();
     throw new NonRetryableJobError("제출 중 중단된 항목은 자동 재시도하지 않습니다.");
+  }
+  if (conn.prepare("SELECT 1 FROM publish_job_items WHERE job_id = ? AND status = 'uncertain' LIMIT 1")
+    .get(context.job.id)) {
+    cancelRemaining(conn, context.job.id, "이전 제출 결과 확인 필요");
+    throw new NonRetryableJobError("결과가 불확실한 항목은 자동 재시도하지 않습니다.");
   }
   conn.prepare(
     `UPDATE publish_job_items SET status = 'pending', step = '재시도 대기', progress = 0,
@@ -291,7 +308,7 @@ function createSubmissionFence(
   conn: Database.Database,
   context: JobHandlerContext,
   item: PublishWorkerItem
-): number {
+): number | null {
   return conn.transaction(() => {
     const current = conn.prepare(
       `SELECT status FROM publish_job_items WHERE id = ? AND job_id = ?`
@@ -308,6 +325,15 @@ function createSubmissionFence(
       job.cancel_requested_at_ms !== null
     ) {
       throw new DOMException("발행 작업이 취소되었거나 lease를 잃었습니다.", "AbortError");
+    }
+    if (item.mode === "draft") {
+      const updated = conn.prepare(
+        `UPDATE publish_job_items SET status = 'submitting', step = '임시저장 요청',
+                progress = 95, updated_at = datetime('now')
+         WHERE id = ? AND status = 'running' AND post_id IS NULL`
+      ).run(item.id);
+      if (updated.changes !== 1) throw new Error("임시저장 항목 fence 기록 실패");
+      return null;
     }
     const inserted = conn.prepare(
       `INSERT INTO posts
@@ -371,25 +397,26 @@ function confirmDraftSaved(
   result: UploadResult
 ) {
   const sequence = result.draftSequence ?? null;
-  const updated = conn.transaction(() => {
-    if (sequence !== null) {
-      conn.prepare("UPDATE drafts SET tistory_draft_sequence = ? WHERE id = ?").run(sequence, item.draft_id);
-    }
-    return conn.prepare(
+  if (sequence === null || !Number.isSafeInteger(sequence) || sequence <= 0) {
+    throw new Error("임시저장 번호를 확인하지 못했습니다.");
+  }
+  conn.transaction(() => {
+    conn.prepare("UPDATE drafts SET tistory_draft_sequence = ? WHERE id = ?").run(sequence, item.draft_id);
+    const changes = conn.prepare(
       `UPDATE publish_job_items
        SET status = 'scheduled', step = ?, progress = 100, error = NULL,
            finished_at = datetime('now'), updated_at = datetime('now')
-       WHERE id = ? AND job_id = ? AND status = 'running' AND mode = 'draft'
+       WHERE id = ? AND job_id = ? AND status = 'submitting' AND mode = 'draft'
          AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND status = 'running' AND lease_token = ?)`
     ).run(
-      sequence !== null ? `임시저장 완료(#${sequence}) — 발행 대기` : "임시저장 완료 — 발행 대기",
+      `임시저장 완료(#${sequence}) — 발행 대기`,
       item.id,
       context.job.id,
       context.job.id,
       context.job.lease_token
     ).changes;
+    if (changes !== 1) throw new Error("임시저장 완료 상태를 저장하지 못했습니다.");
   })();
-  if (updated !== 1) throw new Error("임시저장 완료 상태를 저장하지 못했습니다.");
 }
 
 function markUncertain(
@@ -558,13 +585,13 @@ function itemCounts(conn: Database.Database, jobId: number) {
 // 계획 시점 해시와 일치하는 삽화만 남긴다.
 // 삽화는 발행 필수 요소가 아니므로 불일치·유실은 제외로 처리하고 로그만 남긴다.
 async function filterVerifiedBodyImages(
-  images: { path: string; alt: string; hash: string }[]
-): Promise<{ path: string; alt: string }[]> {
-  const verified: { path: string; alt: string }[] = [];
-  for (const image of images) {
+  images: { path: string; alt: string; hash: string; slot?: BodyImageSlot }[]
+): Promise<{ path: string; alt: string; slot: BodyImageSlot }[]> {
+  const verified: { path: string; alt: string; slot: BodyImageSlot }[] = [];
+  for (const image of withBodyImageSlots(images)) {
     try {
       await verifyThumbnailSnapshot(image.path, image.hash);
-      verified.push({ path: image.path, alt: image.alt });
+      verified.push({ path: image.path, alt: image.alt, slot: image.slot });
     } catch (error) {
       console.warn(`[publish] 본문 삽화 제외 (${image.path}): ${errorMessage(error)}`);
     }

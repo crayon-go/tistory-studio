@@ -45,6 +45,20 @@ function deps(first: string, patches: unknown[], second = pass) {
 }
 
 describe("independent editorial review", () => {
+  it("rejects a malformed table patch without discarding an independent safe prose correction", async () => {
+    const initial = evaluation("REPAIRABLE", [{ code: "cause_overstated", severity: "block", detail: "원인 단정" }], 0.9);
+    const fake = deps(initial, [
+      { operation: "replace_text", target: "| 상태 | 설명 |", replacement: "| 상태 | 설명 |\n| 후보 | 점검 |" },
+      { operation: "replace_text", target: "단서를 원인으로 단정합니다.", replacement: "단서는 추가 확인에 사용합니다." },
+    ]);
+    const result = await runEditorialReview(context("동작 확인", "## 점검\n\n단서를 원인으로 단정합니다.\n\n| 상태 | 설명 |\n|---|---|\n| 후보 | 확인 |"), fake.dependencies);
+    assert.equal(result.repair?.outcome, "applied");
+    assert.equal(result.repair?.patches.length, 1);
+    assert.match(result.repair!.reasons.join(" "), /형식 거부/);
+    assert.match(result.content.bodyMd, /단서는 추가 확인에 사용합니다/);
+    assert.match(result.content.bodyMd, /\| 상태 \| 설명 \|\n\|---\|---\|/);
+    assert.equal(fake.counters().reviews, 2);
+  });
   it("normalizes common reviewer severity vocabulary", () => {
     const parsed = parseEditorialEvaluation(evaluation("REPAIRABLE", [
       { code: "generic_conclusion", severity: "warning", detail: "결론이 일반적" },

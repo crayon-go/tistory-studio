@@ -3,6 +3,7 @@ import path from "node:path";
 import { backupDir } from "./backups";
 import { dataDir, dbPath } from "./db";
 import type { StorageOperationsStatus, StorageVolumeStatus } from "./ops-types";
+import { runtimeJoin, runtimeResolve } from "./runtime-path";
 
 export function getStorageOperationsStatus(): StorageOperationsStatus {
   const dataPath = dataDir();
@@ -15,8 +16,8 @@ export function getStorageOperationsStatus(): StorageOperationsStatus {
     sameFilesystem: dataVolume.device !== null && dataVolume.device === backupVolume.device,
     breakdown: {
       databaseBytes: fileSize(dbPath()) + fileSize(`${dbPath()}-wal`) + fileSize(`${dbPath()}-shm`),
-      thumbnailsBytes: directorySize(path.join(dataPath, "thumbnails")),
-      failuresBytes: directorySize(path.join(dataPath, "failures")),
+      thumbnailsBytes: directorySize(runtimeJoin(dataPath, "thumbnails")),
+      failuresBytes: directorySize(runtimeJoin(dataPath, "failures")),
       backupsBytes: directorySize(backupsPath),
     },
   };
@@ -63,7 +64,7 @@ function volumeStatus(target: string): StorageVolumeStatus {
 }
 
 function nearestExistingPath(target: string): string {
-  let current = path.resolve(target);
+  let current = runtimeResolve(target);
   while (!fs.existsSync(current)) {
     const parent = path.dirname(current);
     if (parent === current) throw new Error(`No accessible parent for ${target}`);
@@ -90,7 +91,7 @@ function directorySize(directory: string): number {
     return 0;
   }
   for (const entry of entries) {
-    const entryPath = path.join(directory, entry.name);
+    const entryPath = runtimeJoin(directory, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) total += directorySize(entryPath);
     else if (entry.isFile()) total += fileSize(entryPath);

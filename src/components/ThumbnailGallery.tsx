@@ -2,6 +2,7 @@
 
 import { useEffect, useEffectEvent, useRef } from "react";
 import { Download, ImageIcon, RefreshCw, X, ZoomIn } from "lucide-react";
+import { extractArticleSections, getBodyImageSectionIndexes } from "@/lib/article-layout";
 import {
   type ThumbnailCandidate,
   type SlotKey,
@@ -13,6 +14,7 @@ import {
 
 export function ThumbnailSection({
   slots,
+  bodyMarkdown,
   loading,
   error,
   onGenerate,
@@ -24,6 +26,7 @@ export function ThumbnailSection({
   onRegenerateSlot,
 }: {
   slots: SlotState[] | null;
+  bodyMarkdown: string;
   loading: boolean;
   error: string | null;
   onGenerate: () => void;
@@ -35,21 +38,30 @@ export function ThumbnailSection({
   onRegenerateSlot?: (key: SlotKey) => void;
 }) {
   // 슬롯 정의 순서로 고정 표시 — 응답 순서에 의존하면 카드가 뒤섞인다.
+  const indexes = getBodyImageSectionIndexes(extractArticleSections(bodyMarkdown).length);
   const ordered: SlotState[] = SLOT_DEFAULTS.map((defaults) => {
     const slot = slots?.find((item) => item.key === defaults.key);
-    return slot ?? { key: defaults.key, modelTag: defaults.modelTag, status: "pending" as const };
+    // 표시만 바꾸고 원래 생성 상태/후보는 유지해야 본문이 길어질 때 다시 쓸 수 있다.
+    if (defaults.key !== "main" && indexes[defaults.key] === null) {
+      return { ...slot, key: defaults.key, status: "failed", error: "해당 없음: 본문 섹션이 3개 이상일 때만 삽화를 생성합니다." };
+    }
+    if (slot?.status === "failed" && slot.error?.startsWith("해당 없음:")) {
+      return { ...slot, error: "아직 생성하지 않았습니다." };
+    }
+    return slot ?? { key: defaults.key, modelTag: defaults.modelTag, status: "failed" as const, error: "아직 생성하지 않았습니다." };
   });
   const doneCount = ordered.filter((slot) => slot.status === "done").length;
+  const applicableCount = ordered.filter((slot) => !slot.error?.startsWith("해당 없음:")).length;
 
   return (
     <div className="rounded-md border border-zinc-200 bg-zinc-50 p-2.5 dark:border-zinc-700 dark:bg-zinc-800/50">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 text-xs text-zinc-700 dark:text-zinc-300">
           <ImageIcon className="h-3.5 w-3.5" />
-          <span className="font-semibold">본문 이미지 {SLOT_DEFAULTS.length}장</span>
+          <span className="font-semibold">본문 이미지</span>
           <span className="text-zinc-400">
-            · 대표 1장 + 삽화 {SLOT_DEFAULTS.length - 1}장
-            {slots ? ` · ${doneCount}/${SLOT_DEFAULTS.length} 완료` : ""}
+            · 대표 + 섹션별 선택 삽화
+            {slots ? ` · ${doneCount}/${applicableCount} 완료` : ""}
           </span>
         </div>
         <button
@@ -75,7 +87,7 @@ export function ThumbnailSection({
       )}
 
       {slots && (
-        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
           {ordered.map((slot) => (
             <ThumbnailSlotCard
               key={slot.key}
@@ -85,7 +97,7 @@ export function ThumbnailSection({
               onZoom={() => slot.candidate && onZoom(slot.candidate)}
               onSelect={() => onSelect?.(slot.key)}
               onRegenerate={
-                onRegenerateSlot ? () => onRegenerateSlot(slot.key) : undefined
+                onRegenerateSlot && !loading ? () => onRegenerateSlot(slot.key) : undefined
               }
             />
           ))}
@@ -116,7 +128,9 @@ function ThumbnailSlotCard({
   const label = SLOT_LABELS[slot.key] ?? slot.key;
   // 대표 이미지는 티스토리가 본문 첫 이미지를 자동 지정하므로 main 슬롯만 후보다.
   const isPrimarySlot = slot.key === PRIMARY_SLOT;
-  // gpt-image-2 = amber, gpt-image-1.5(폴백) = violet
+  const notApplicable = slot.error?.startsWith("해당 없음:") ?? false;
+  const notGenerated = slot.error === "아직 생성하지 않았습니다.";
+  // 기본 모델(gpt-image-2.5) = amber, gpt-image-1.5(폴백) = violet
   const tone =
     actualModel === "gpt-image-1.5"
       ? {
@@ -137,7 +151,7 @@ function ThumbnailSlotCard({
       <div className="border-b border-zinc-200 px-1.5 py-0.5 text-[9px] font-semibold text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
         {label}
       </div>
-      <div className="relative block aspect-[1536/1024] w-full bg-zinc-100 dark:bg-zinc-800">
+      <div className="relative block h-20 w-full bg-zinc-100 dark:bg-zinc-800">
         {slot.status === "done" && slot.candidate ? (
           <>
             <button
@@ -150,7 +164,7 @@ function ThumbnailSlotCard({
               <img
                 src={slot.candidate.url}
                 alt=""
-                className="h-full w-full object-cover"
+                className="h-full w-full object-contain"
               />
               <span
                 aria-hidden="true"
@@ -170,10 +184,22 @@ function ThumbnailSlotCard({
               <Download className="h-3 w-3" aria-hidden="true" />
             </button>
           </>
+        ) : slot.status === "failed" && (notApplicable || notGenerated) ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-1 p-1 text-center text-zinc-500 dark:text-zinc-400">
+            <span className="text-[10px] font-medium">{notApplicable ? "해당 없음" : "미생성"}</span>
+            <span className="text-[9px]" title={slot.error}>
+              {notApplicable ? "본문 섹션 3개 이상일 때 생성" : "아직 생성하지 않았습니다."}
+            </span>
+            {!notApplicable && onRegenerate && (
+              <button type="button" onClick={onRegenerate} className="rounded border px-1.5 py-0.5 text-[9px]">
+                생성
+              </button>
+            )}
+          </div>
         ) : slot.status === "failed" ? (
           <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-red-50 p-1 text-center dark:bg-red-950">
             <span className="text-[10px] font-medium text-red-600 dark:text-red-300">
-              {isTimeoutError(slot.error) ? "타임아웃" : "생성 실패"}
+              {slot.error?.includes("취소") ? "생성 취소됨" : isTimeoutError(slot.error) ? "타임아웃" : "생성 실패"}
             </span>
             {slot.error && (
               <span
@@ -200,7 +226,7 @@ function ThumbnailSlotCard({
           </div>
         )}
       </div>
-      {(actualModel || (slot.status === "done" && slot.candidate)) && (
+      {!notApplicable && !notGenerated && (actualModel || (slot.status === "done" && slot.candidate)) && (
         <div className="flex flex-wrap items-center justify-center gap-1 px-1 py-0.5">
           {actualModel && (
             <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${tone.badge}`}>
@@ -210,7 +236,7 @@ function ThumbnailSlotCard({
           {isFallback && (
             <span
               className="rounded bg-orange-100 px-1.5 py-0.5 text-[9px] font-bold text-orange-800 dark:bg-orange-900/40 dark:text-orange-200"
-              title="gpt-image-2 실패로 gpt-image-1.5로 생성됨"
+              title="기본 모델(gpt-image-2.5) 실패로 gpt-image-1.5로 생성됨"
             >
               폴백
             </span>
@@ -247,7 +273,7 @@ function ThumbnailSlotCard({
   );
 }
 
-// 타임아웃은 사용자에게 별도로 표시 — gpt-image-2가 10분 한도에 걸리는 케이스가 흔하다.
+// 타임아웃은 사용자에게 별도로 표시 — preview 이미지 모델이 10분 한도에 걸리는 케이스가 흔했다(gpt-image-2 실측).
 function isTimeoutError(msg: string | undefined): boolean {
   if (!msg) return false;
   return /timeout|timed out|aborted|AbortError/i.test(msg);
@@ -326,23 +352,26 @@ export function ThumbnailLightbox({
         onClick={(e) => e.stopPropagation()}
       >
         <h2 id="thumbnail-lightbox-title" className="sr-only">
-          메인 이미지 미리보기
+          이미지 미리보기
         </h2>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={candidate.url}
-          alt=""
+          alt={candidate.altText ?? ""}
           className="max-h-[80vh] max-w-[90vw] rounded-lg object-contain shadow-2xl"
         />
         <div className="mt-3 flex items-center justify-between gap-3 rounded-lg bg-white/95 px-4 py-2.5 dark:bg-zinc-900/95">
           <div className="min-w-0">
+            <p className="text-xs text-zinc-600 dark:text-zinc-400">
+              주제 기반 대체 설명입니다. 생성 이미지의 실제 내용은 직접 확인해 주세요.
+            </p>
             {candidate.modelTag && (
               <div className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 {candidate.modelTag}
                 {candidate.fallback && (
                   <span
                     className="rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-800 dark:bg-orange-900/40 dark:text-orange-200"
-                    title="gpt-image-2 실패로 gpt-image-1.5로 생성됨"
+                    title="기본 모델(gpt-image-2.5) 실패로 gpt-image-1.5로 생성됨"
                   >
                     폴백
                   </span>

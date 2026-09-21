@@ -374,9 +374,18 @@ function bestCompetitionMatch(seed: string, competition: CompetitionSignal[]): C
 }
 
 function bestSearchAdMatch(seed: string, signals: SearchAdSignal[]): SearchAdSignal | null {
+  // Search Ad returns compacted keywords; keep punctuation that identifies products.
+  const canonical = (value: string) => value.normalize("NFC").toLowerCase().replace(/\s+/g, "");
+  const exact = signals.find((item) => canonical(item.keyword) === canonical(seed));
+  if (exact) return exact;
+  const matchTokens = (value: string) => value.normalize("NFC").toLowerCase()
+    .replace(/[^0-9a-z가-힣\s+#.-]/g, " ").split(/\s+/).filter((token) => token.length >= 2);
+  const tokens = matchTokens(seed);
   let best: { item: SearchAdSignal; score: number } | null = null;
   for (const item of signals) {
-    const score = overlapRatio(tokenize(seed), tokenize(item.keyword));
+    const other = matchTokens(item.keyword);
+    if ([...tokens, ...other].some((token) => /[+#.-]/.test(token) && !(tokens.includes(token) && other.includes(token)))) continue;
+    const score = overlapRatio(tokens, other);
     if (!best || score > best.score) best = { item, score };
   }
   return best && best.score >= 0.5 ? best.item : null;

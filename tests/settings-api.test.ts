@@ -5,9 +5,10 @@ import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-settings-api-"));
+const originalDataDir = process.env.TISTORY_DATA_DIR;
+const originalClientId = process.env.ADSENSE_CLIENT_ID;
 process.env.TISTORY_DATA_DIR = tmpDir;
-// adsenseEnabled는 퍼블리셔 ID와 슬롯 ID가 모두 있을 때만 true다.
-// 퍼블리셔 ID는 계정 식별자라 코드 기본값이 없고 환경변수로만 들어온다.
+// Use a synthetic publisher, never the local environment's account.
 process.env.ADSENSE_CLIENT_ID = "ca-pub-0000000000000000";
 
 let dbMod: typeof import("../src/lib/db");
@@ -23,6 +24,10 @@ beforeEach(() => dbMod.db().exec("DELETE FROM settings;"));
 after(() => {
   dbMod.closeDb();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+  if (originalDataDir === undefined) delete process.env.TISTORY_DATA_DIR;
+  else process.env.TISTORY_DATA_DIR = originalDataDir;
+  if (originalClientId === undefined) delete process.env.ADSENSE_CLIENT_ID;
+  else process.env.ADSENSE_CLIENT_ID = originalClientId;
 });
 
 describe("settings API validation", () => {
@@ -37,6 +42,7 @@ describe("settings API validation", () => {
       dailyPublishCount: 4,
       publishMode: "publish",
       excludeWeekends: true,
+      adsenseClientId: "ca-pub-0000000000000000",
       adsenseInArticleSlot: "123456",
       adsenseEnabled: true,
     });
@@ -86,6 +92,126 @@ describe("settings API validation", () => {
     assert.equal(response.status, 400);
     assert.equal(dbMod.getDailyPublishCount(), 2);
     assert.equal(dbMod.getSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY), "123456");
+  });
+
+  it("GET exposes the effective publisher even without a slot and does not write overrides", async () => {
+    const response = await settingsRoute.GET();
+    assert.equal(response.status, 200);
+    const settings = await response.json();
+    assert.equal(settings.adsenseClientId, dbMod.DEFAULT_ADSENSE_CLIENT);
+    assert.equal(settings.adsenseInArticleSlot, null);
+    assert.equal(settings.adsenseEnabled, false);
+    assert.equal(dbMod.getSetting(dbMod.ADSENSE_CLIENT_KEY), null);
+
+    dbMod.setSetting(dbMod.ADSENSE_CLIENT_KEY, "ca-pub-1111111111111111");
+    dbMod.setSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY, "654321");
+    const stored = await (await settingsRoute.GET()).json();
+    assert.equal(stored.adsenseClientId, "ca-pub-1111111111111111");
+    assert.equal(stored.adsenseInArticleSlot, "654321");
+    assert.equal(stored.adsenseEnabled, true);
+  });
+
+  it("saves a complete publisher/slot pair without claiming ownership validation", async () => {
+    const response = await settingsRoute.PUT(request(JSON.stringify({
+      adsenseClientId: "ca-pub-1111111111111111",
+      adsenseInArticleSlot: "000001234567",
+    })));
+    assert.equal(response.status, 200);
+    assert.deepEqual(dbMod.getAdsenseConfig(), {
+      clientId: "ca-pub-1111111111111111",
+      slotId: "000001234567",
+    });
+    const settings = await response.json();
+    assert.equal(settings.adsenseClientId, "ca-pub-1111111111111111");
+    assert.equal(settings.adsenseInArticleSlot, "000001234567");
+  });
+
+  it("rejects invalid publisher formats and types without changing either setting", async () => {
+    dbMod.setSetting(dbMod.ADSENSE_CLIENT_KEY, "ca-pub-1111111111111111");
+    dbMod.setSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY, "123456");
+    for (const adsenseClientId of [
+      "pub-2222222222222222", "ca-pub-222222222222222", "ca-pub-22222222222222222",
+      "ca-pub-222222222222222x", "CA-PUB-2222222222222222", 123, false, {}, [],
+    ]) {
+      const response = await settingsRoute.PUT(request(JSON.stringify({
+        dailyPublishCount: 5, adsenseClientId, adsenseInArticleSlot: "654321",
+      })));
+      assert.equal(response.status, 400, JSON.stringify(adsenseClientId));
+      assert.equal((await response.json()).field, "adsenseClientId");
+      assert.equal(dbMod.getDailyPublishCount(), dbMod.DEFAULT_DAILY_PUBLISH_COUNT);
+      assert.deepEqual(dbMod.getAdsenseConfig(), { clientId: "ca-pub-1111111111111111", slotId: "123456" });
+    }
+  });
+
+  it("requires an explicit paired slot and rejects half-blank or invalid pairs atomically", async () => {
+    dbMod.setSetting(dbMod.ADSENSE_CLIENT_KEY, "ca-pub-1111111111111111");
+    dbMod.setSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY, "123456");
+    for (const pair of [
+      { adsenseClientId: "ca-pub-2222222222222222" },
+      { adsenseClientId: "ca-pub-1111111111111111" },
+      { adsenseClientId: "" },
+      { adsenseClientId: null },
+      { adsenseClientId: "ca-pub-2222222222222222", adsenseInArticleSlot: "" },
+      { adsenseClientId: "ca-pub-2222222222222222", adsenseInArticleSlot: null },
+      { adsenseClientId: "", adsenseInArticleSlot: "654321" },
+      { adsenseClientId: null, adsenseInArticleSlot: "654321" },
+      { adsenseClientId: "ca-pub-2222222222222222", adsenseInArticleSlot: "12345" },
+      { adsenseClientId: "ca-pub-2222222222222222", adsenseInArticleSlot: "1234567890123" },
+      { adsenseClientId: "ca-pub-2222222222222222", adsenseInArticleSlot: 654321 },
+    ]) {
+      const response = await settingsRoute.PUT(request(JSON.stringify({ dailyPublishCount: 5, ...pair })));
+      assert.equal(response.status, 400, JSON.stringify(pair));
+      assert.equal(dbMod.getDailyPublishCount(), dbMod.DEFAULT_DAILY_PUBLISH_COUNT);
+      assert.deepEqual(dbMod.getAdsenseConfig(), { clientId: "ca-pub-1111111111111111", slotId: "123456" });
+    }
+  });
+
+  it("stores paired blanks to disable rather than restoring the environment publisher", async () => {
+    for (const blank of ["", "   ", null]) {
+      dbMod.setSetting(dbMod.ADSENSE_CLIENT_KEY, "ca-pub-1111111111111111");
+      dbMod.setSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY, "123456");
+      const response = await settingsRoute.PUT(request(JSON.stringify({
+        adsenseClientId: blank, adsenseInArticleSlot: blank,
+      })));
+      assert.equal(response.status, 200);
+      const settings = await response.json();
+      assert.equal(settings.adsenseClientId, "");
+      assert.equal(settings.adsenseInArticleSlot, "");
+      assert.equal(settings.adsenseEnabled, false);
+      assert.equal(dbMod.getSetting(dbMod.ADSENSE_CLIENT_KEY), "");
+      assert.equal(dbMod.getSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY), "");
+      assert.equal(dbMod.getAdsenseConfig(), null);
+      assert.equal((await (await settingsRoute.GET()).json()).adsenseClientId, "");
+    }
+  });
+
+  it("preserves shipped slot-only updates and clearing without changing the publisher", async () => {
+    dbMod.setSetting(dbMod.ADSENSE_CLIENT_KEY, "ca-pub-1111111111111111");
+    for (const adsenseInArticleSlot of [" 654321 ", null, ""]) {
+      const response = await settingsRoute.PUT(request(JSON.stringify({ adsenseInArticleSlot })));
+      assert.equal(response.status, 200);
+      assert.equal(dbMod.getSetting(dbMod.ADSENSE_CLIENT_KEY), "ca-pub-1111111111111111");
+      assert.equal(dbMod.getSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY), adsenseInArticleSlot?.trim() ?? "");
+    }
+  });
+
+  it("rolls back the publisher and other settings if the paired slot write fails", async () => {
+    dbMod.setSetting(dbMod.ADSENSE_CLIENT_KEY, "ca-pub-1111111111111111");
+    dbMod.setSetting(dbMod.ADSENSE_IN_ARTICLE_SLOT_KEY, "123456");
+    dbMod.db().exec(`CREATE TEMP TRIGGER reject_adsense_slot BEFORE INSERT ON settings
+      WHEN NEW.key = 'adsense_in_article_slot'
+      BEGIN SELECT RAISE(ABORT, 'test slot write failure'); END;`);
+    try {
+      await assert.rejects(settingsRoute.PUT(request(JSON.stringify({
+        dailyPublishCount: 5,
+        adsenseClientId: "ca-pub-2222222222222222",
+        adsenseInArticleSlot: "654321",
+      }))), /test slot write failure/);
+      assert.equal(dbMod.getDailyPublishCount(), dbMod.DEFAULT_DAILY_PUBLISH_COUNT);
+      assert.deepEqual(dbMod.getAdsenseConfig(), { clientId: "ca-pub-1111111111111111", slotId: "123456" });
+    } finally {
+      dbMod.db().exec("DROP TRIGGER reject_adsense_slot;");
+    }
   });
 });
 

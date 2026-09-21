@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { clampNumber } from "@/lib/utils";
+import { hasUnresolvedRewriteForPost } from "@/lib/rewrite-jobs";
 
 interface RefreshTaskInput {
   page?: string;
@@ -191,28 +192,26 @@ export async function DELETE(req: Request) {
   }
 
   const conn = db();
-  const blocked = conn.prepare(
-    `SELECT 1 FROM content_refresh_tasks crt
-     LEFT JOIN jobs sj ON sj.id = crt.suggest_job_id
-     LEFT JOIN rewrite_apply_attempts raa ON raa.task_id = crt.id
-     LEFT JOIN jobs aj ON aj.id = raa.job_id
-     WHERE crt.id = ? AND (
-       sj.status IN ('pending','running') OR aj.status IN ('pending','running') OR
-       raa.state = 'submitting'
-     ) LIMIT 1`
-  ).get(id);
-  if (blocked) {
-    return NextResponse.json({ error: "진행 중이거나 결과 확인이 필요한 작업은 삭제할 수 없습니다." }, { status: 409 });
-  }
-  const result = conn
-    .prepare(`DELETE FROM content_refresh_tasks WHERE id = ?`)
-    .run(id);
+  return conn.transaction(() => {
+    const task = conn.prepare("SELECT page FROM content_refresh_tasks WHERE id = ?").get(id) as { page: string } | undefined;
+    if (!task) return NextResponse.json({ error: "작업을 찾을 수 없습니다." }, { status: 404 });
+    const blocked = conn.prepare(
+      `SELECT 1 FROM content_refresh_tasks crt
+       LEFT JOIN jobs sj ON sj.id = crt.suggest_job_id
+       LEFT JOIN rewrite_apply_attempts raa ON raa.task_id = crt.id
+       LEFT JOIN jobs aj ON aj.id = raa.job_id
+       WHERE crt.id = ? AND (
+         sj.status IN ('pending','running') OR aj.status IN ('pending','running') OR
+         raa.state IN ('submitting', 'uncertain')
+       ) LIMIT 1`
+    ).get(id);
+    if (blocked || hasUnresolvedRewriteForPost(conn, task.page)) {
+      return NextResponse.json({ error: "진행 중이거나 결과 확인이 필요한 작업은 삭제할 수 없습니다." }, { status: 409 });
+    }
+    conn.prepare("DELETE FROM content_refresh_tasks WHERE id = ?").run(id);
 
-  if (result.changes === 0) {
-    return NextResponse.json({ error: "작업을 찾을 수 없습니다." }, { status: 404 });
-  }
-
-  return NextResponse.json({ ok: true, id });
+    return NextResponse.json({ ok: true, id });
+  }).immediate();
 }
 
 function parseJson(value: string | null): unknown {

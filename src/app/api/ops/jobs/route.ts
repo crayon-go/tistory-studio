@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { requestJobCancellation, retryJob } from "@/lib/jobs";
+import { requestJobCancellation, retryJob, supportsGenericJobControl } from "@/lib/jobs";
 import { clampNumber } from "@/lib/utils";
 import {
   apiError,
@@ -108,14 +108,17 @@ export async function PATCH(req: Request) {
   }
 
   const conn = db();
-  const job = conn.prepare("SELECT queue_version, status FROM jobs WHERE id = ?").get(id) as
-    | { queue_version: number; status: string }
+  const job = conn.prepare("SELECT queue_version, status, type FROM jobs WHERE id = ?").get(id) as
+    | { queue_version: number; status: string; type: string }
     | undefined;
   if (!job) {
     return NextResponse.json({ error: "작업을 찾을 수 없습니다." }, { status: 404 });
   }
   if (job.queue_version !== 1) {
     return NextResponse.json({ error: "과거 작업 이력은 변경할 수 없습니다." }, { status: 409 });
+  }
+  if (!supportsGenericJobControl(job.type)) {
+    return NextResponse.json({ error: "This job requires its feature-specific cancellation workflow." }, { status: 409 });
   }
   if (status !== "cancelled") {
     return NextResponse.json(
@@ -156,9 +159,9 @@ export async function POST(req: Request) {
   if (source.queue_version !== 1) {
     return NextResponse.json({ error: "과거 작업 이력은 재시도할 수 없습니다." }, { status: 409 });
   }
-  if (source.type === "publish.run" || source.type === "rewrite.apply") {
+  if (!supportsGenericJobControl(source.type)) {
     return NextResponse.json(
-      { error: "외부 쓰기 작업은 전용 확인/재시도 절차를 사용해야 합니다." },
+      { error: "This job requires its feature-specific recovery workflow." },
       { status: 409 }
     );
   }

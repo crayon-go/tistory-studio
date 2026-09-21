@@ -2,7 +2,13 @@
 // thumbnails.ts는 sharp 등 server-only 의존성을 import하므로 클라이언트에서 못 가져옴.
 // 이 파일은 타입과 상수만 export → 클라이언트 번들에 안전하게 포함.
 
-export type ThumbSource = "azure-openai-1.5" | "azure-openai-2" | "legacy";
+// azure-openai-2는 gpt-image-2로 생성된 기존 캐시 항목 호환용(2026-09-19 이후 신규 생성 없음).
+export type ThumbSource = "azure-openai-1.5" | "azure-openai-2" | "azure-openai-2.5" | "legacy";
+
+// 이미지 생성 기본/폴백 모델. 서버는 AZURE_OPENAI_DEPLOYMENT_25 / _15로 덮어쓸 수 있고,
+// 여기 상수는 클라이언트(생성 전 뱃지)와 서버 기본값이 공유하는 이름이다.
+export const PRIMARY_IMAGE_MODEL = "gpt-image-2.5-sunburst";
+export const FALLBACK_IMAGE_MODEL = "gpt-image-1.5";
 
 export interface ThumbnailVisualBrief {
   subject: string;
@@ -36,10 +42,10 @@ export interface ThumbnailValidation {
 export interface ThumbnailCandidate {
   id: string;
   source: ThumbSource;
-  modelTag?: string; // "gpt-image-1.5" / "gpt-image-2" — 실제 생성에 성공한 모델
+  modelTag?: string; // "gpt-image-2.5-sunburst" / "gpt-image-1.5" — 실제 생성에 성공한 모델
   url: string;
   ext: "jpg";
-  // gpt-image-2가 타임아웃/에러로 실패해 gpt-image-1.5로 생성한 경우 true.
+  // 기본 모델(gpt-image-2.5)이 타임아웃/에러로 실패해 gpt-image-1.5로 생성한 경우 true.
   fallback?: boolean;
   fallbackReason?: string;
   contentHash: string;
@@ -73,10 +79,10 @@ export interface SlotState {
 }
 
 export const SLOT_DEFAULTS: { key: SlotKey; modelTag?: string }[] = [
-  { key: "main", modelTag: "gpt-image-2" },
-  { key: "body1", modelTag: "gpt-image-2" },
-  { key: "body2", modelTag: "gpt-image-2" },
-  { key: "outro", modelTag: "gpt-image-2" },
+  { key: "main", modelTag: PRIMARY_IMAGE_MODEL },
+  { key: "body1", modelTag: PRIMARY_IMAGE_MODEL },
+  { key: "body2", modelTag: PRIMARY_IMAGE_MODEL },
+  { key: "outro", modelTag: PRIMARY_IMAGE_MODEL },
 ];
 
 // 검수 화면에서 슬롯이 본문 어디에 들어가는지 알려주는 라벨.

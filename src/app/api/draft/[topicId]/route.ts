@@ -3,11 +3,15 @@ import { db } from "@/lib/db";
 import { enqueueJob } from "@/lib/jobs";
 import type { DraftJobPayload } from "@/lib/draft-worker";
 import { canTransitionTopicStatus, transitionTopicStatus } from "@/lib/topic-state";
+import { harvestModeBlock } from "@/lib/harvest";
 
 export async function POST(
   _req: Request,
   { params }: { params: Promise<{ topicId: string }> }
 ) {
+  const blocked = harvestModeBlock("초안 생성");
+  if (blocked) return blocked;
+
   const { topicId: rawTopicId } = await params;
   const topicId = Number(rawTopicId);
   if (!Number.isInteger(topicId) || topicId <= 0) {

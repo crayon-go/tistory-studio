@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarClock, CheckCheck, Eraser, ExternalLink, Eye, Inbox, Loader2, Rocket, Square } from "lucide-react";
 import type { HealthResponse } from "@/lib/ops-types";
 import { fetchJson, poll } from "@/lib/client-api";
+import type { PublishResolutionOutcome, ResolvePublishItemInput } from "@/lib/publish-resolution";
 
 interface PublishPlanCheck {
   area: string;
@@ -38,6 +39,11 @@ type PublishItemStatus =
 // 'publish' = 자동으로 예약 발행까지 끝낸다. 'draft' = 티스토리 임시저장함까지만 넣고
 // 사람이 관리자에서 예약 시각을 지정해 직접 발행한다(캡차 우회 불가 대응).
 type PublishMode = "publish" | "draft";
+interface PublishSettings {
+  dailyPublishCount: number;
+  publishMode: PublishMode;
+  excludeWeekends: boolean;
+}
 
 interface PublishBatchItem extends ScheduleItem {
   id: number;
@@ -49,7 +55,7 @@ interface PublishBatchItem extends ScheduleItem {
   url: string | null;
   diagnosticsDir: string | null;
   error: string | null;
-  resolutionOutcome: "confirmed_scheduled" | "confirmed_absent" | null;
+  resolutionOutcome: PublishResolutionOutcome | null;
   resolutionNote: string | null;
   resolvedAt: string | null;
   resolvedBy: string | null;
@@ -66,6 +72,7 @@ interface PublishBatch {
   completed: number;
   unresolved: number;
   resolvedScheduled: number;
+  resolvedDraft: number;
   resolvedAbsent: number;
   awaitingHandoff: number;
   items: PublishBatchItem[];
@@ -106,6 +113,51 @@ function toLocalInput(iso: string): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+export function promptPublishResolution(
+  item: Pick<PublishBatchItem, "title" | "mode" | "postId" | "handoffAt" | "url">,
+  outcome: PublishResolutionOutcome,
+  dialogs: Pick<Window, "confirm" | "prompt"> = window
+): ResolvePublishItemInput | null {
+  const absentStatement = "임시저장함과 글 목록 모두 확인: 해당 글 없음";
+  if (outcome === "confirmed_absent" && !dialogs.confirm(
+    `'${item.title}'의 임시저장함과 전체 글 목록(예약/공개/비공개)을 모두 직접 확인했나요?\n\n어느 곳에도 글이 없을 때만 다시 발행대기로 돌리세요. 예약 목록만 확인하면 중복 발행할 수 있습니다.`
+  )) return null;
+  const note = dialogs.prompt(outcome === "confirmed_absent"
+    ? `두 목록 모두 확인한 경우 다음 문구와 확인 근거를 입력하세요:\n${absentStatement}`
+    : outcome === "confirmed_draft"
+      ? "임시저장함에서 제목과 본문이 일치하는 글을 확인한 근거를 입력하세요. 아직 발행된 글이 아니며 인계 대기열로 이동합니다."
+      : "전체 글 목록에서 확인한 예약/발행 시각과 근거를 입력하세요.");
+  if (!note?.trim()) return null;
+  if (outcome === "confirmed_absent" && !note.includes(absentStatement)) {
+    throw new Error(`두 목록을 직접 확인한 뒤 '${absentStatement}'을 메모에 명시하세요.`);
+  }
+  const input: ResolvePublishItemInput = { outcome, note: note.trim() };
+  if (outcome === "confirmed_draft") {
+    const sequence = dialogs.prompt("티스토리에서 직접 확인한 임시저장 번호(sequence)를 입력하세요.");
+    if (sequence === null) return null;
+    if (!/^\d+$/.test(sequence.trim()) || !Number.isSafeInteger(Number(sequence)) || Number(sequence) <= 0) {
+      throw new Error("유효한 임시저장 번호가 필요합니다.");
+    }
+    input.draftSequence = Number(sequence);
+  } else if (outcome === "confirmed_scheduled") {
+    const url = dialogs.prompt(item.postId === null
+      ? "복구 항목의 실제 글 URL을 입력하세요 (필수)."
+      : "확인된 글 URL이 있으면 입력하세요. 아직 없으면 비워 두세요.", item.url ?? "");
+    if (url === null) return null;
+    input.url = url.trim() || null;
+    if (item.postId === null) {
+      if (!input.url) throw new Error("복구 항목은 실제 글 URL이 필요합니다.");
+      const time = dialogs.prompt("직접 확인한 실제 예약/발행 시각을 시간대와 함께 입력하세요. 예: 2026-09-21T09:00:00+09:00 (필수)");
+      if (time === null) return null;
+      if (!/(Z|[+-]\d{2}:\d{2})$/i.test(time.trim()) || !Number.isFinite(new Date(time).getTime())) {
+        throw new Error("시간대가 포함된 실제 예약/발행 시각이 필요합니다.");
+      }
+      input.scheduledAt = new Date(time).toISOString();
+    }
+  }
+  return input;
+}
+
 export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone: () => void }) {
   const [count, setCount] = useState<number | null>(null);
   const [mode, setMode] = useState<PublishMode>("publish");
@@ -124,6 +176,10 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
   const [resetting, setResetting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const notifiedTerminal = useRef<number | null>(null);
+  const settingsRequest = useRef<Promise<boolean> | null>(null);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
 
   const running = batch ? !TERMINAL_BATCH.has(batch.status) : false;
   const batchId = batch?.id;
@@ -138,16 +194,17 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
   }, []);
 
   useEffect(() => {
-    fetch("/api/settings")
-      .then((response) => response.json())
-      .then((data: { dailyPublishCount: number; publishMode?: PublishMode; excludeWeekends?: boolean }) => {
+    const controller = new AbortController();
+    fetchJson<PublishSettings>("/api/settings", { signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return;
         setCount(data.dailyPublishCount);
         setMode(data.publishMode === "draft" ? "draft" : "publish");
         setExcludeWeekends(Boolean(data.excludeWeekends));
+        setSettingsLoaded(true);
       })
-      .catch(() => {
-        setCount(3);
-        setExcludeWeekends(false);
+      .catch((err) => {
+        if (!controller.signal.aborted) setSettingsError(`설정을 불러오지 못했습니다: ${String(err)}`);
       });
     fetch("/api/publish/batches/active")
       .then((response) => response.json())
@@ -157,6 +214,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
       .then((response) => response.json())
       .then((data: HandoffResponse) => setHandoffs(data))
       .catch(() => {});
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -186,35 +244,57 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
     loadHandoffs();
   }, [batch, onDone, loadHandoffs]);
 
-  async function changeCount(value: number) {
+  function changeCount(value: number) {
     setCount(value);
     setSchedule(null);
-    await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dailyPublishCount: value }),
-    }).catch(() => {});
+    void saveSettings({ dailyPublishCount: value, publishMode: mode, excludeWeekends });
   }
 
-  async function changeMode(value: PublishMode) {
+  function changeMode(value: PublishMode) {
     setMode(value);
     setSchedule(null);
     setDailyLimit(null);
-    await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ publishMode: value }),
-    }).catch(() => {});
+    if (count !== null) void saveSettings({ dailyPublishCount: count, publishMode: value, excludeWeekends });
   }
 
-  async function changeExcludeWeekends(value: boolean) {
+  function changeExcludeWeekends(value: boolean) {
     setExcludeWeekends(value);
     setSchedule(null);
-    await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ excludeWeekends: value }),
-    }).catch(() => {});
+    if (count !== null) void saveSettings({ dailyPublishCount: count, publishMode: mode, excludeWeekends: value });
+  }
+
+  async function saveSettings(settings: PublishSettings): Promise<boolean> {
+    setSettingsSaving(true);
+    setSettingsError(null);
+    const request = (async () => {
+      try {
+        const saved = await fetchJson<PublishSettings>("/api/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(settings),
+        });
+        if (saved.dailyPublishCount !== settings.dailyPublishCount || saved.publishMode !== settings.publishMode || saved.excludeWeekends !== settings.excludeWeekends) {
+          throw new Error("저장된 설정이 선택한 값과 다릅니다.");
+        }
+        return true;
+      } catch (err) {
+        setSettingsError(`설정 저장 실패: ${String(err)} 실행하지 않았습니다. 다시 시도해주세요.`);
+        return false;
+      }
+    })();
+    settingsRequest.current = request;
+    try {
+      return await request;
+    } finally {
+      if (settingsRequest.current === request) settingsRequest.current = null;
+      setSettingsSaving(false);
+    }
+  }
+
+  async function verifySettings(): Promise<boolean> {
+    if (!settingsLoaded || count === null) return false;
+    if (settingsRequest.current && !(await settingsRequest.current)) return false;
+    return saveSettings({ dailyPublishCount: count, publishMode: mode, excludeWeekends });
   }
 
   async function previewSchedule() {
@@ -222,6 +302,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
     setPreviewLoading(true);
     setError(null);
     try {
+      if (!(await verifySettings())) return;
       const response = await fetch("/api/publish/plan");
       const data = (await response.json().catch(() => ({}))) as {
         schedule?: ScheduleItem[];
@@ -246,12 +327,13 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
 
   async function runPublish() {
     if (running || enqueueing || readyCount === 0) return;
-    if (!(await confirmHealthBeforePublish())) return;
     setEnqueueing(true);
     setError(null);
     setSchedule(null);
     setPreviewOpen(false);
     try {
+      if (!(await verifySettings())) return;
+      if (!(await confirmHealthBeforePublish())) return;
       const response = await fetch("/api/publish/run", { method: "POST" });
       const data = (await response.json().catch(() => ({}))) as { batch?: PublishBatch; error?: string };
       if (!response.ok || !data.batch) throw new Error(data.error ?? `HTTP ${response.status}`);
@@ -281,28 +363,22 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
     }
   }
 
-  // 확인 필요 판정. 사유는 묻지 않고(사용자 요청) 어느 버튼을 눌렀는지만 기록한다 —
-  // 서버가 note를 필수로 받으므로 버튼별 기본 문구를 넣는다.
-  // '미등록 확인'은 글을 다시 발행대기로 되돌리는 비가역 판정이라 확인만 유지한다.
-  async function resolveUncertain(item: PublishBatchItem, outcome: "confirmed_scheduled" | "confirmed_absent") {
+  async function resolveUncertain(item: PublishBatchItem, outcome: PublishResolutionOutcome) {
     if (!batch || resolvingItemId !== null || !TERMINAL_BATCH.has(batch.status)) return;
-    if (outcome === "confirmed_absent" && !window.confirm(
-      `'${item.title}'이 티스토리 예약/임시저장 목록에 없음을 직접 확인했나요?\n\n미등록으로 확정하면 이 글은 다시 발행대기가 됩니다.`
-    )) return;
-    const note = outcome === "confirmed_scheduled"
-      ? "화면에서 예약 확인"
-      : "화면에서 미등록 확인";
     setResolvingItemId(item.id);
     setError(null);
     try {
+      const input = promptPublishResolution(item, outcome);
+      if (!input) return;
       const response = await fetch(`/api/publish/items/${item.id}/resolution`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ outcome, note }),
+        body: JSON.stringify(input),
       });
       const data = (await response.json().catch(() => ({}))) as { batch?: PublishBatch; error?: string };
       if (!response.ok || !data.batch) throw new Error(data.error ?? `HTTP ${response.status}`);
       setBatch(data.batch);
+      loadHandoffs();
       onDone();
     } catch (resolveError) {
       setError(resolveError instanceof Error ? resolveError.message : String(resolveError));
@@ -382,7 +458,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
     }
   }
 
-  // 끝난 배치가 남긴 취소·확인 필요 표시를 화면에서 치운다(이력은 DB에 남는다).
+  // 종료된 취소/해결 표시만 정리한다. 미해결 항목과 이력은 보존한다.
   async function resetLeftovers() {
     if (resetting) return;
     setResetting(true);
@@ -399,7 +475,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
       if (data.uncertainKept > 0) {
         setError(
           `확인 필요 ${data.uncertainKept}개는 티스토리에 등록됐는지 알 수 없어 남겨뒀습니다. ` +
-          "예약 확인 / 미등록 확인으로 직접 판정하세요."
+          "임시저장함과 전체 글 목록을 모두 확인한 뒤 저장/예약 확인 또는 두 목록 모두 없음으로 판정하세요."
         );
       }
       onDone();
@@ -413,7 +489,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
   async function confirmHealthBeforePublish(): Promise<boolean> {
     try {
       const response = await fetch("/api/health");
-      if (!response.ok) return true;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const health = (await response.json()) as HealthResponse;
       const watched = new Set(["bedrock", "azure-openai", "gsc", "tistory"]);
       const warnings = health.services.filter((service) => watched.has(service.id) && service.status !== "ok");
@@ -422,7 +498,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
         `실행 전 헬스 체크 주의가 있습니다.\n\n${warnings.map((service) => `- ${service.label}: ${service.detail}`).join("\n")}\n\n그래도 예약 발행을 실행할까요?`
       );
     } catch {
-      return true;
+      return window.confirm("서비스 상태를 확인하지 못했습니다. 확인 없이 발행을 실행할까요?");
     }
   }
 
@@ -431,7 +507,8 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
     batch && TERMINAL_BATCH.has(batch.status) &&
     batch.items.some((item) => item.status === "cancelled" || item.status === "uncertain")
   );
-  const visibleItems: Array<ScheduleItem | PublishBatchItem> = batch?.items ?? schedule ?? [];
+  const showingPreview = previewOpen && schedule !== null;
+  const visibleItems: Array<ScheduleItem | PublishBatchItem> = showingPreview ? schedule : batch?.items ?? [];
   const doneCount = batch?.completed ?? 0;
   const total = batch?.total ?? schedule?.length ?? 0;
   const overallPct = batch && total > 0
@@ -456,7 +533,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
                 { value: "publish", label: "자동 발행" },
                 { value: "draft", label: "임시저장" },
               ] as const).map((option) => (
-                <button key={option.value} onClick={() => changeMode(option.value)} disabled={running}
+                <button key={option.value} onClick={() => changeMode(option.value)} disabled={running || settingsSaving || enqueueing || previewLoading || !settingsLoaded}
                   title={option.value === "draft"
                     ? "글을 티스토리 임시저장함까지만 넣습니다. 예약 시각 지정과 발행 클릭(캡차)은 사람이 직접 합니다."
                     : "예약 발행까지 자동으로 끝냅니다. 계정에 캡차 플래그가 걸려 있으면 최종 발행에서 막힙니다."}
@@ -470,7 +547,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
             <span className="text-xs text-zinc-500">하루</span>
             <div className="flex overflow-hidden rounded-md border border-zinc-300 dark:border-zinc-700">
               {[1, 2, 3, 4, 5].map((value) => (
-                <button key={value} onClick={() => changeCount(value)} disabled={running}
+                <button key={value} onClick={() => changeCount(value)} disabled={running || settingsSaving || enqueueing || previewLoading || !settingsLoaded}
                   className={`px-2.5 py-1 text-xs font-medium transition disabled:opacity-50 ${count === value ? "bg-emerald-600 text-white" : "bg-white text-zinc-600 hover:bg-zinc-50 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}>
                   {value}
                 </button>
@@ -479,18 +556,18 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
             <span className="text-xs text-zinc-500">개</span>
           </div>
           <label className="inline-flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-300">
-            <input type="checkbox" checked={excludeWeekends} disabled={running}
+            <input type="checkbox" checked={excludeWeekends} disabled={running || settingsSaving || enqueueing || previewLoading || !settingsLoaded}
               onChange={(event) => changeExcludeWeekends(event.target.checked)}
               className="h-3.5 w-3.5 rounded border-zinc-300" />
             주말 제외
           </label>
-          <button onClick={previewSchedule} disabled={running || previewLoading || readyCount === 0}
+          <button onClick={previewSchedule} disabled={running || previewLoading || enqueueing || !settingsLoaded || readyCount === 0}
             className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800">
             {previewLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />}
             스케줄 미리보기
           </button>
           {clearableLeftovers && (
-            <button onClick={resetLeftovers} disabled={resetting} title="끝난 배치가 남긴 취소·확인 필요 표시를 화면에서 치웁니다. 이력은 그대로 남습니다."
+            <button onClick={resetLeftovers} disabled={resetting} title="종료된 취소/해결 표시만 정리합니다. 미해결 확인 필요 항목과 이력은 보존합니다."
               className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800">
               {resetting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eraser className="h-3.5 w-3.5" />}
               초기화
@@ -503,7 +580,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
               {batch?.cancelRequested ? "취소 처리 중" : "작업 취소"}
             </button>
           ) : (
-            <button onClick={runPublish} disabled={enqueueing || readyCount === 0}
+            <button onClick={runPublish} disabled={enqueueing || previewLoading || !settingsLoaded || readyCount === 0}
               className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50">
               {enqueueing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Rocket className="h-3.5 w-3.5" />}
               {enqueueing ? "작업 등록 중..." : mode === "draft" ? "임시저장 실행" : "예약 발행 실행"}
@@ -518,18 +595,20 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
           예약 시각 지정과 발행 클릭(캡차 1회)은 아래 대기열에서 직접 하세요. 글당 약 1분.
         </div>
       )}
-      {error && <div className="mt-3 rounded-md border border-red-200 bg-red-50 p-2 text-[11px] text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">{error}</div>}
-      {batch?.error && TERMINAL_BATCH.has(batch.status) && <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">{batch.error}</div>}
-      {batch && (batch.unresolved > 0 || batch.resolvedScheduled > 0 || batch.resolvedAbsent > 0) && (
+      {settingsSaving && <p role="status" className="mt-2 text-xs text-zinc-500">설정 저장 확인 중...</p>}
+      {settingsError && <p role="alert" className="mt-2 text-xs text-red-600">{settingsError}{!settingsLoaded && " 페이지를 다시 열어 설정을 확인하세요."}</p>}
+      {error && <div role="alert" className="mt-3 rounded-md border border-red-200 bg-red-50 p-2 text-[11px] text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">{error}</div>}
+      {!showingPreview && batch?.error && TERMINAL_BATCH.has(batch.status) && <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">{batch.error}</div>}
+      {!showingPreview && batch && (batch.unresolved > 0 || batch.resolvedScheduled > 0 || batch.resolvedDraft > 0 || batch.resolvedAbsent > 0) && (
         <div className="mt-3 text-[11px] text-zinc-500">
-          확인 필요 {batch.unresolved}개 · 수동 예약 확인 {batch.resolvedScheduled}개 · 수동 미등록 확인 {batch.resolvedAbsent}개
+          확인 필요 {batch.unresolved}개 · 수동 예약 확인 {batch.resolvedScheduled}개 · 수동 임시저장 확인 {batch.resolvedDraft}개 · 두 목록 모두 없음 {batch.resolvedAbsent}개
         </div>
       )}
 
-      {batch && total > 0 && (
+      {!showingPreview && batch && total > 0 && (
         <div className="mt-3">
           <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-500">
-            <span>전체 진행 {doneCount}/{total}</span>
+            <span>{running ? "실행 중" : "이전 실행 결과"} #{batch.id} · {doneCount}/{total}</span>
             <span className="tabular-nums">{overallPct}%</span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
@@ -538,15 +617,15 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
         </div>
       )}
 
-      {visibleItems.length > 0 && (
+      {(visibleItems.length > 0 || showingPreview) && (
         <div className="mt-3 space-y-1">
-          {!batch && previewOpen && (
+          {showingPreview && (
             <div className="mb-2 flex items-center justify-between text-[11px] text-zinc-500">
-              <span>Dry-run {visibleItems.length}개 · 품질/썸네일/HTML/태그/카테고리 점검 포함</span>
+              <span>새 스케줄 미리보기 {visibleItems.length}개 · 아직 실행하지 않았습니다</span>
               <button onClick={() => setPreviewOpen(false)} className="hover:underline">접기</button>
             </div>
           )}
-          {!batch && previewOpen && dailyLimit?.reached && (
+          {showingPreview && dailyLimit?.reached && (
             <div className="mb-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
               {mode === "draft"
                 ? `티스토리 임시저장함 상한(100개)으로 이번에는 ${dailyLimit.remaining}개까지만 저장됩니다. 대기열을 먼저 비우세요.`
@@ -563,7 +642,7 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
                   <span className="shrink-0 tabular-nums text-zinc-500">{fmt(item.scheduledAt)}</span>
                   <span className="w-24 shrink-0 text-right">{persisted ? <ItemStatus item={persisted} /> : <span className="text-zinc-400">-</span>}</span>
                 </div>
-                {!batch && previewOpen && <DryRunChecks item={item} />}
+                {showingPreview && <DryRunChecks item={item} />}
                 {persisted && persisted.status !== "pending" && (
                   <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
                     <div className={`h-full rounded-full transition-all duration-300 ${persisted.status === "failed" || persisted.status === "uncertain" ? "bg-red-500" : "bg-emerald-500"}`}
@@ -573,21 +652,21 @@ export function PublishBar({ readyCount, onDone }: { readyCount: number; onDone:
                 {persisted?.status === "uncertain" && persisted.resolutionOutcome === null && (
                   <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-amber-200 pt-2 dark:border-amber-900">
                     <span className="mr-auto text-[11px] text-amber-700 dark:text-amber-300">
-                      티스토리 관리자에서 제목과 예약 시각을 직접 확인하세요.
+                      임시저장함과 전체 글 목록(예약/공개/비공개)을 모두 확인하세요. 임시저장 확인은 발행이 아니라 인계 대기열 복구입니다.
                     </span>
                     {!batch || !TERMINAL_BATCH.has(batch.status) ? (
                       <span className="text-[11px] text-zinc-500">작업 종료 대기</span>
                     ) : (
                       <>
-                        <button onClick={() => resolveUncertain(persisted, "confirmed_scheduled")}
+                        <button onClick={() => resolveUncertain(persisted, persisted.mode === "draft" && persisted.handoffAt === null ? "confirmed_draft" : "confirmed_scheduled")}
                           disabled={resolvingItemId !== null}
                           className="rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50">
-                          {resolvingItemId === persisted.id ? "처리 중" : "예약 확인"}
+                          {resolvingItemId === persisted.id ? "처리 중" : persisted.mode === "draft" && persisted.handoffAt === null ? "임시저장 확인 → 발행 대기" : "예약/발행 확인"}
                         </button>
                         <button onClick={() => resolveUncertain(persisted, "confirmed_absent")}
                           disabled={resolvingItemId !== null}
                           className="rounded-md border border-amber-400 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:text-amber-200 dark:hover:bg-amber-950">
-                          미등록 확인
+                          두 목록 모두 없음
                         </button>
                         <a href="/ops" className="text-[11px] text-blue-600 hover:underline">Ops에서 확인</a>
                       </>

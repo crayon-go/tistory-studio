@@ -1,5 +1,8 @@
 import { db } from "./db";
+import { blogUrl } from "./blog-url";
 import {
+  normalizedLinkUrl,
+  stripRelatedPostsSection,
   rankLinkCandidates,
   type LinkCandidate,
   type LinkSourceRow,
@@ -8,7 +11,13 @@ import {
 // 발행 완료 + URL이 확보된 글 목록 (내부 링크 소스).
 // excludeDraftId가 있으면 해당 초안은 제외.
 export function publishedLinkSources(excludeDraftId?: number): LinkSourceRow[] {
-  return db()
+  let origin: string;
+  try {
+    origin = new URL(blogUrl()).origin;
+  } catch {
+    return [];
+  }
+  const rows = db()
     .prepare(
       `SELECT d.title, t.category, t.keyword, p.tistory_url
        FROM drafts d
@@ -18,10 +27,15 @@ export function publishedLinkSources(excludeDraftId?: number): LinkSourceRow[] {
           AND p.tistory_url IS NOT NULL AND p.tistory_url != ''
           AND p.cancelled_at IS NULL
          AND d.id != ?
-       ORDER BY d.updated_at DESC
-       LIMIT 80`
+       ORDER BY d.updated_at DESC, d.id DESC`
     )
     .all(excludeDraftId ?? -1) as LinkSourceRow[];
+  return rows.filter((row) => {
+    const value = normalizedLinkUrl(row.tistory_url);
+    if (!value) return false;
+    const url = new URL(value);
+    return url.origin === origin && url.pathname !== "/" && !/^\/manage(?:\/|$)/.test(url.pathname);
+  });
 }
 
 // 새 글 주제와 관련 높은 기존 발행글을 골라 초안 프롬프트에 넣을 후보를 만든다.
@@ -52,20 +66,9 @@ export function backlinkSourcesForNewPost(
 ): BacklinkSourceCandidate[] {
   // 후보 = 새 글을 제외한 모든 발행글. 새 글 제목+키워드를 '대상 텍스트'로 보고
   // 각 옛 글이 그와 얼마나 관련 있는지로 점수를 매긴다.
-  const rows = db()
-    .prepare(
-      `SELECT d.title, t.category, t.keyword, p.tistory_url
-       FROM drafts d
-       JOIN topics t ON t.id = d.topic_id
-       JOIN posts p ON p.draft_id = d.id
-        WHERE t.status = 'published'
-          AND p.tistory_url IS NOT NULL AND p.tistory_url != ''
-          AND p.cancelled_at IS NULL
-         AND p.tistory_url != ?
-       ORDER BY d.updated_at DESC
-       LIMIT 120`
-    )
-    .all(newPost.url) as LinkSourceRow[];
+  const rows = publishedLinkSources().filter(
+    (row) => normalizedLinkUrl(row.tistory_url) !== normalizedLinkUrl(newPost.url)
+  );
 
   const targetText = `${newPost.title} ${newPost.keyword ?? ""}`;
   const ranked = rankLinkCandidates(targetText, newPost.category, rows, limit);
@@ -83,16 +86,20 @@ export function backlinkSourcesForNewPost(
 }
 
 // 글 본문(마크다운) 끝에 붙일 '함께 보면 좋은 글' 블록. 후보가 없으면 빈 문자열.
-// ⚠️ LLM에 맡기지 않고 코드가 직접 만든다 → 항상 실제 제목 3개가 확실히 들어간다.
+// LLM 대신 코드가 실제 제목으로 최대 3개의 링크를 만든다.
 // 발행 시 mdToHtml이 H2 + 불릿 리스트로 변환한다.
 export function relatedPostsMarkdown(candidates: LinkCandidate[]): string {
-  const usable = candidates.filter((c) => c.url).slice(0, 3);
+  const usable = candidates.filter((c) => c.title?.trim() && normalizedLinkUrl(c.url)).slice(0, 3);
   if (usable.length === 0) return "";
   const lines = [
     "",
     "## 함께 보면 좋은 글",
     // 앵커는 '실제 글 제목' 그대로. 요약·축약하지 않는다.
-    ...usable.map((c) => `- [${c.title}](${c.url})`),
+    ...usable.map((c) => {
+      const title = c.title.replace(/([\\[\]`*_<>])/g, "\\$1").replace(/[\r\n]+/g, " ");
+      const url = normalizedLinkUrl(c.url)!.replace(/\(/g, "%28").replace(/\)/g, "%29");
+      return `- [${title}](${url})`;
+    }),
   ];
   return lines.join("\n");
 }
@@ -101,6 +108,6 @@ export function relatedPostsMarkdown(candidates: LinkCandidate[]): string {
 export function appendRelatedPostsToBody(bodyMd: string, candidates: LinkCandidate[]): string {
   const block = relatedPostsMarkdown(candidates);
   if (!block) return bodyMd;
-  if (/^##\s*함께 보면 좋은 글/m.test(bodyMd)) return bodyMd; // 이미 있음
+  if (stripRelatedPostsSection(bodyMd) !== bodyMd) return bodyMd; // 이미 있음
   return `${bodyMd.trimEnd()}\n${block}\n`;
 }

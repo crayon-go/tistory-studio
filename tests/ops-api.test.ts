@@ -106,7 +106,7 @@ describe("ops API routes", () => {
   });
 
   it("cooperatively cancels durable jobs and keeps legacy history read-only", async () => {
-    const durable = jobsLib.enqueueJob("durable-cancel", null, { availableAtMs: 0 });
+    const durable = jobsLib.enqueueJob("publish.verify", null, { availableAtMs: 0 });
     const claim = jobsLib.claimJob({ id: durable.job.id, owner: "ops-test", leaseMs: 60_000 });
     assert.ok(claim);
     const durableRes = await jobsRoute.PATCH(new Request("http://localhost/api/ops/jobs", {
@@ -172,6 +172,23 @@ describe("ops API routes", () => {
       body: JSON.stringify({ id: source.job.id, action: "retry" }),
     }));
     assert.equal(res.status, 409);
+  });
+
+  it("rejects generic controls that cannot repair feature-owned state", async () => {
+    for (const type of ["publish.run", "rewrite.apply", "rewrite.suggest", "draft.generate", "thumbnail.generate", "unknown"]) {
+      const source = jobsLib.enqueueJob(type, null, { availableAtMs: 0 }).job;
+      const cancel = await jobsRoute.PATCH(new Request("http://localhost/api/ops/jobs", {
+        method: "PATCH", body: JSON.stringify({ id: source.id, status: "cancelled" }),
+      }));
+      assert.equal(cancel.status, 409, type);
+      assert.equal(jobsLib.getJob(source.id)?.status, "pending");
+      dbMod.db().prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(source.id);
+      const retry = await jobsRoute.POST(new Request("http://localhost/api/ops/jobs", {
+        method: "POST", body: JSON.stringify({ id: source.id, action: "retry" }),
+      }));
+      assert.equal(retry.status, 409, type);
+      assert.equal(jobsLib.getJob(source.id)?.status, "failed");
+    }
   });
 
   it("lists unresolved publish items separately from routine scheduled checks", async () => {

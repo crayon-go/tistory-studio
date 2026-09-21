@@ -6,7 +6,8 @@ import { normalizeDraftStructure } from "./draft-structure";
 import { upsertExperimentSnapshot } from "./experiment-log";
 import { buildFactSheet, factSheetEvidenceBundle, formatFactSheet } from "./fact-sheet";
 import { humanizeDraftBody, type HumanizeResult } from "./humanize";
-import { appendRelatedPostsToBody, linkCandidatesForTopic } from "./internal-links";
+import { appendRelatedPostsToBody, linkCandidatesForTopic, publishedLinkSources } from "./internal-links";
+import { rankLinkCandidates, stripRelatedPostsSection } from "./content-analysis";
 import { NonRetryableJobError, type JobHandler, type JobHandlerContext } from "./job-worker";
 import { pickXmlTag } from "./llm-output";
 import {
@@ -27,6 +28,7 @@ import { recordUsage } from "./usage";
 import { repairDraft as runDraftRepair, type DraftRepairOutcome } from "./draft-repair";
 import { reviewDraft as runDraftEditorialReview, type DraftEditorialOutcome } from "./draft-editorial";
 import { EDITORIAL_RUBRIC_VERSION } from "./editorial-policy";
+import { isTopicExpired } from "./topic-suggestion-policy";
 
 const MAX_TOKENS = 24_000;
 const TOKEN_PER_CHAR = 1.2;
@@ -40,6 +42,12 @@ interface DraftTopic {
   category: string;
   difficulty: number;
   status: string;
+  reader_problem?: string | null;
+  search_intent?: string | null;
+  evidence_required?: string | null;
+  why_now?: string | null;
+  freshness_class?: string | null;
+  expires_at?: string | null;
 }
 
 export interface DraftJSON {
@@ -130,7 +138,7 @@ export interface DraftWorkerDependencies {
   }) => Promise<DraftEditorialOutcome>;
 }
 
-const defaultDependencies: DraftWorkerDependencies = {
+export const defaultDraftWorkerDependencies: DraftWorkerDependencies = {
   generateDraft: generateDraftWithClaude,
   humanize: humanizeDraftBody,
   generateThumbnails: generateAllThumbnailsStreaming,
@@ -142,7 +150,7 @@ const defaultDependencies: DraftWorkerDependencies = {
 };
 
 export function createDraftJobHandler(
-  dependencies: DraftWorkerDependencies = defaultDependencies
+  dependencies: DraftWorkerDependencies = defaultDraftWorkerDependencies
 ): JobHandler {
   return async (context) => handleDraftJob(context, dependencies);
 }
@@ -156,9 +164,15 @@ async function handleDraftJob(
   const payload = parsePayload(context.payload);
   const conn = db();
   const topic = conn
-    .prepare("SELECT id, title, keyword, category, difficulty, status FROM topics WHERE id = ?")
+    .prepare(`SELECT id, title, keyword, category, difficulty, status,
+      reader_problem, search_intent, evidence_required, why_now, freshness_class, expires_at
+      FROM topics WHERE id = ?`)
     .get(payload.topicId) as DraftTopic | undefined;
   if (!topic) throw new Error("topic not found");
+  if (isTopicExpired(topic.expires_at)) {
+    recoverTopic(topic.id);
+    throw new NonRetryableJobError("주제의 유효기간이 만료되었습니다. 시의성과 근거를 갱신한 뒤 다시 생성하세요.");
+  }
   if (topic.status !== "drafting") {
     const resumed = context.job.attempts > 1 && canTransitionTopicStatus(topic.status, "drafting");
     if (!resumed) throw new Error(`draft job cannot run while topic is ${topic.status}`);
@@ -244,12 +258,7 @@ async function handleDraftJob(
       publishProgress(true);
     }
 
-    finalBody = normalizeDraftStructure(finalBody).bodyMd;
-    try {
-      finalBody = appendRelatedPostsToBody(finalBody, linkCandidatesForTopic(topic));
-    } catch {
-      // Internal links are optional; preserve the generated body on lookup failure.
-    }
+    finalBody = normalizeDraftStructure(stripRelatedPostsSection(finalBody)).bodyMd;
 
     const committed = commitDraft(conn, payload, topic, generated.draft, finalBody, generated.provenance);
     const draftId = committed.draftId;
@@ -273,6 +282,30 @@ async function handleDraftJob(
         };
         finalBody = repairedRow.body_md;
       }
+    }
+    // Assemble links on newly generated/repaired content before its content-hashed review.
+    try {
+      const articleBody = stripRelatedPostsSection(finalBody);
+      const candidates = rankLinkCandidates(
+        `${finalDraft.title} ${articleBody}`, topic.category, publishedLinkSources(draftId), 3
+      );
+      const linkedBody = appendRelatedPostsToBody(articleBody, candidates);
+      if (linkedBody !== finalBody) {
+        const previousRevision = draftRevision;
+        conn.transaction(() => {
+          const updated = conn.prepare(
+            `UPDATE drafts SET body_md = ?, revision = revision + 1, updated_at = datetime('now')
+             WHERE id = ? AND revision = ?`
+          ).run(linkedBody, draftId, previousRevision);
+          if (updated.changes !== 1) throw new Error("편집 내용이 먼저 저장되어 관련 글을 자동 추가하지 않았습니다.");
+          inheritDraftContentAudit(conn, draftId, previousRevision, previousRevision + 1);
+        })();
+        draftRevision++;
+        finalBody = linkedBody;
+        finalDraft = { ...finalDraft, body_md: finalBody };
+      }
+    } catch (error) {
+      progress.warning = `관련 글 처리 실패: ${errorMessage(error)}`;
     }
     if (generated.provenance && dependencies.editorialReview) {
       progress.phase = "editorial";
@@ -546,6 +579,19 @@ async function generateDraftWithClaude(
 }
 
 export function buildUserPrompt(topic: DraftTopic, factSheetLines: string[] = []): string {
+  let linkContext: string[] = [];
+  try {
+    const candidates = linkCandidatesForTopic(topic);
+    if (candidates.length > 0) {
+      linkContext = [
+        "내부 링크 참고 후보 (현재 주제와 연결되는 경우에만 참고):",
+        ...candidates.map((candidate) => JSON.stringify({ title: candidate.title, url: candidate.url })),
+        "'함께 보면 좋은 글' 블록은 작성하지 마세요. 최종 본문에 맞춰 시스템이 추가합니다.",
+      ];
+    }
+  } catch {
+    // Link lookup must not block generation or remove the evidence context.
+  }
   return [
     "다음 주제로 블로그 글 초안을 작성해주세요.",
     "",
@@ -554,7 +600,15 @@ export function buildUserPrompt(topic: DraftTopic, factSheetLines: string[] = []
     `**카테고리**: ${topic.category}`,
     `**난이도**: ${topic.difficulty === 1 ? "입문" : topic.difficulty === 2 ? "중급" : "심화"}`,
     `**콘텐츠 정책 버전**: ${CONTENT_POLICY_VERSION}`,
+    `**독자가 해결할 문제 (reader_problem)**: ${topic.reader_problem ?? "미지정"}`,
+    `**검색 의도 (search_intent)**: ${topic.search_intent ?? "미지정"}`,
+    `**필요한 근거 (evidence_required)**: ${topic.evidence_required ?? "미지정"}`,
+    `**지금 다루는 이유 (why_now)**: ${topic.why_now ?? "미지정"}`,
+    `**시의성 분류 (freshness_class)**: ${topic.freshness_class ?? "미지정"}`,
+    `**유효기간 (expires_at)**: ${topic.expires_at ?? "미지정"}`,
+    "위 주제 메타데이터는 편집 방향이며 검증된 사실이 아닙니다. 필요한 근거는 아래 EVIDENCE_BUNDLE에서 확인하고, 없으면 약속의 범위를 줄이세요.",
     ...factSheetLines,
+    ...linkContext,
     "",
     "시스템 프롬프트의 모든 규칙을 지켜 <title><meta><tags><body> XML 태그 형식으로만 응답하세요.",
   ].join("\n");

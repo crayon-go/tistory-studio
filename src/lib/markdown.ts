@@ -34,21 +34,9 @@ const TH_STYLE =
 const TD_STYLE = "border:1px solid #e2e8f0;padding:10px 12px;color:#1e293b;vertical-align:top;";
 const TR_EVEN_STYLE = "background:#fafbfc;";
 
-// 글 맨 앞의 도입부 써머리(선두 blockquote 블록)를 제거.
-// 본문은 보통 `> 한 줄 요약` 으로 시작하는데, 발행 시 이 도입부를 빼고 올린다.
-// 선두 공백/빈 줄을 건너뛰고, 연속된 `>` 인용 라인 묶음을 통째로 제거.
+// Retain the exported name, but never infer redundancy from blockquote syntax.
 export function stripLeadingSummary(md: string): string {
-  const lines = md.split("\n");
-  let i = 0;
-  // 선두 빈 줄 스킵
-  while (i < lines.length && lines[i].trim() === "") i++;
-  // 첫 비어있지 않은 줄이 blockquote가 아니면 그대로 반환
-  if (i >= lines.length || !/^\s*>/.test(lines[i])) return md;
-  // 연속된 blockquote 라인 묶음 제거
-  while (i < lines.length && /^\s*>/.test(lines[i])) i++;
-  // 인용 블록 직후의 빈 줄도 정리
-  while (i < lines.length && lines[i].trim() === "") i++;
-  return lines.slice(i).join("\n");
+  return md;
 }
 
 // 헤딩 앵커 id용 슬러그 — 한글 보존, 공백은 대시, 특수문자 제거.
@@ -126,7 +114,7 @@ export function mdToHtml(md: string): string {
     while (listStack.length > 0) closeCurrentList();
   }
 
-  function openListItem(type: "ul" | "ol", indent: number, content: string) {
+  function openListItem(type: "ul" | "ol", indent: number, content: string, start = 1) {
     flushPara();
     flushQuote();
     while (
@@ -139,7 +127,7 @@ export function mdToHtml(md: string): string {
     let top = listStack[listStack.length - 1];
     if (!top || indent > top.indent) {
       if (top?.itemOpen) top.itemHasChild = true;
-      out.push(`<${type}>`);
+      out.push(type === "ol" && start !== 1 ? `<ol start="${start}">` : `<${type}>`);
       top = { type, indent, itemOpen: false, itemHasChild: false };
       listStack.push(top);
     } else {
@@ -147,7 +135,7 @@ export function mdToHtml(md: string): string {
       if (top.type !== type) {
         out.push(`</${top.type}>`);
         listStack.pop();
-        out.push(`<${type}>`);
+        out.push(type === "ol" && start !== 1 ? `<ol start="${start}">` : `<${type}>`);
         top = { type, indent, itemOpen: false, itemHasChild: false };
         listStack.push(top);
       }
@@ -185,7 +173,10 @@ export function mdToHtml(md: string): string {
     if (!line.trim()) {
       flushPara();
       flushQuote();
-      closeAllLists();
+      let next = i + 1;
+      while (next < lines.length && !lines[next].trim()) next++;
+      // Blank lines separate loose list items, not the list itself.
+      if (!/^\s*(?:[-*]|\d+\.)\s+/.test(lines[next] ?? "")) closeAllLists();
       continue;
     }
 
@@ -229,7 +220,7 @@ export function mdToHtml(md: string): string {
     if (listMatch) {
       const indent = Math.floor(listMatch[1].length / 2);
       const type: "ul" | "ol" = /^\d+\.$/.test(listMatch[2]) ? "ol" : "ul";
-      openListItem(type, indent, listMatch[3]);
+      openListItem(type, indent, listMatch[3], type === "ol" ? Number.parseInt(listMatch[2], 10) : 1);
       continue;
     }
 
@@ -266,6 +257,7 @@ export function mdToHtml(md: string): string {
       continue;
     }
 
+    closeAllLists();
     paraBuf.push(line);
   }
 
@@ -321,13 +313,22 @@ function splitTableRow(line: string): string[] {
 }
 
 function inlineFormat(s: string): string {
-  let r = escapeHtml(s);
-  r = r.replace(/`([^`]+)`/g, `<code style="${INLINE_CODE_STYLE}">$1</code>`);
+  let prefix = "MARKDOWNINLINE";
+  while (s.includes(prefix)) prefix += "X";
+  const tokens: string[] = [];
+  const protect = (html: string) => `${prefix}${tokens.push(html) - 1}END`;
+  // Protect literal code, escaped punctuation and link attributes from later formatting.
+  let r = s.replace(/(?<!\\)`([^`]+)`/g, (_match, code: string) => protect(`<code style="${INLINE_CODE_STYLE}">${escapeHtml(code)}</code>`));
+  r = r.replace(/\\([\\`*{}\[\]()#+\-.!_|<>])/g, (_match, character: string) => protect(escapeHtml(character)));
+  r = escapeHtml(r);
+  r = r.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label: string, href: string) =>
+    !href.includes(prefix) && isSafeLinkHref(href) ? `${protect(`<a href="${href}">`)}${label}${protect("</a>")}` : label
+  );
   r = r.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   r = r.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, "<em>$1</em>");
-  r = r.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label: string, href: string) =>
-    isSafeLinkHref(href) ? `<a href="${href}">${label}</a>` : label
-  );
+  for (let index = tokens.length - 1; index >= 0; index--) {
+    r = r.replaceAll(`${prefix}${index}END`, () => tokens[index]);
+  }
   return r;
 }
 

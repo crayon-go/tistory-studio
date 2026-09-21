@@ -58,13 +58,14 @@ function localDateAt(base: Date, dayOffset: number, minuteOfDay: number): Date {
 
 // 슬롯 i 내 랜덤 분(minute-of-day). slotSize 경계 '안쪽'에 가둔다.
 // ⚠️ 반올림으로 다음 슬롯 경계를 넘으면 slotOfMinute가 slot+1로 오인해 재실행 시
-//    슬롯 점유 판정이 어긋난다. 따라서 floor + 상단 1분 여유로 항상 같은 슬롯에 머물게 한다.
+//    슬롯 점유 판정이 어긋난다. 정수 분의 시작은 ceil, 상단은 미포함으로 제한한다.
 function randomMinuteInSlot(slot: number, count: number): number {
   const slotSize = WINDOW_SPAN_MIN / count;
-  const start = WINDOW_START_MIN + slot * slotSize;
-  // [start, start+slotSize) 범위 안에서만. 상단 경계(start+slotSize)는 포함하지 않음.
-  const offset = Math.min(Math.floor(Math.random() * slotSize), Math.ceil(slotSize) - 1);
-  return Math.floor(start) + Math.max(0, offset);
+  const start = Math.ceil(WINDOW_START_MIN + slot * slotSize);
+  // Only integer minutes inside the original half-open slot are eligible.
+  const end = Math.ceil(WINDOW_START_MIN + (slot + 1) * slotSize);
+  const offset = Math.min(Math.floor(Math.random() * (end - start)), end - start - 1);
+  return start + Math.max(0, offset);
 }
 
 // minute-of-day가 어느 슬롯에 속하는지 (count 분할 기준). 범위 밖이면 가장 가까운 슬롯.
@@ -96,7 +97,7 @@ export function computeSchedule(
   now: Date = new Date(),
   options: ScheduleOptions = {}
 ): ScheduledAssignment[] {
-  if (items.length === 0 || count < 1) return [];
+  if (items.length === 0 || !Number.isInteger(count) || count < 1 || count > WINDOW_SPAN_MIN) return [];
 
   // 정렬: 우선순위 desc, 동점 시 topicId asc. 이후 같은 카테고리 연속 배치를 완화한다.
   const sortedByPriority = [...items].sort((a, b) => {
@@ -110,9 +111,11 @@ export function computeSchedule(
 
   // 기존 예약을 날짜별 점유 슬롯 집합으로 변환 (내일 이후만, 그 이전은 무시).
   const usedSlots = new Map<string, Set<number>>();
+  const dailyCounts = new Map<string, number>();
   for (const d of existingScheduled) {
-    if (d.getTime() < tomorrow.getTime()) continue;
+    if (!Number.isFinite(d.getTime()) || d.getTime() < tomorrow.getTime()) continue;
     const key = dayKey(d);
+    dailyCounts.set(key, (dailyCounts.get(key) ?? 0) + 1);
     const minute = d.getHours() * 60 + d.getMinutes();
     const slot = slotOfMinute(minute, count);
     if (!usedSlots.has(key)) usedSlots.set(key, new Set());
@@ -144,7 +147,13 @@ export function computeSchedule(
         slot = 0;
         continue;
       }
-      const used = usedSlots.get(dayKey(dayDate));
+      const key = dayKey(dayDate);
+      if ((dailyCounts.get(key) ?? 0) >= count) {
+        dayOffset++;
+        slot = 0;
+        continue;
+      }
+      const used = usedSlots.get(key);
       if (used && used.has(slot)) {
         slot++; // 점유된 슬롯 건너뜀
         continue;
@@ -160,6 +169,7 @@ export function computeSchedule(
         dayOffset,
         slot,
       });
+      dailyCounts.set(key, (dailyCounts.get(key) ?? 0) + 1);
       slot++;
       break;
     }

@@ -19,7 +19,7 @@ describe("draft-structure", () => {
     assert.equal(result.afterH2, 3);
   });
 
-  it("demotes method H2 headings to H3 when H2 count is too high", () => {
+  it("preserves peer method headings regardless of section count", () => {
     const body = [
       "## 권한 오류가 왜 생기는지부터",
       "본문",
@@ -41,14 +41,14 @@ describe("draft-structure", () => {
 
     const result = normalizeDraftStructure(body);
 
-    assert.equal(result.changed, true);
+    assert.equal(result.changed, false);
     assert.equal(result.beforeH2, 8);
-    assert.equal(result.afterH2, 3);
-    assert.ok(result.bodyMd.includes("### 방법 1"));
+    assert.equal(result.afterH2, 8);
+    assert.equal(result.bodyMd, body);
     assert.ok(result.bodyMd.includes("## 마무리"));
   });
 
-  it("removes a leading TL;DR blockquote and keeps the lead paragraph first", () => {
+  it("preserves an answer-first summary blockquote", () => {
     const body = [
       "> Claude Code 오류를 빠르게 해결하는 요약입니다.",
       "",
@@ -60,12 +60,12 @@ describe("draft-structure", () => {
 
     const result = normalizeDraftStructure(body);
 
-    assert.equal(result.changed, true);
-    assert.equal(result.removedLeadingSummary, true);
-    assert.ok(result.bodyMd.startsWith("Claude Code command not found"));
+    assert.equal(result.changed, false);
+    assert.equal(result.removedLeadingSummary, false);
+    assert.equal(result.bodyMd, body);
   });
 
-  it("preserves the first H2 and final wrap-up when demoting extra H2 headings", () => {
+  it("preserves all headings instead of imposing an appearance quota", () => {
     const body = [
       "## 첫 섹션",
       "## 둘째 섹션",
@@ -79,8 +79,15 @@ describe("draft-structure", () => {
 
     const result = normalizeDraftStructure(body);
 
-    assert.equal(result.afterH2, 6);
+    assert.equal(result.afterH2, 8);
     assert.ok(result.bodyMd.startsWith("## 첫 섹션"));
     assert.ok(result.bodyMd.includes("## 마무리"));
+  });
+
+  it("does not delete the line after a quote or alter heading examples in code", () => {
+    const body = "> 핵심 답\n바로 이어지는 설명\n\n~~~md\n## 예시\n~~~\n\n## 실제 섹션";
+    const result = normalizeDraftStructure(body);
+    assert.equal(result.bodyMd, body);
+    assert.equal(result.afterH2, 1);
   });
 });

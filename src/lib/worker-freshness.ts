@@ -17,15 +17,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { readWorkerRuntimeStatus } from "./runtime-status";
 
-// 워커가 실제로 import하는 코드가 사는 곳. 여기 파일이 워커 기동보다 새로우면 stale.
-const WATCHED = [
-  { dir: "src/lib", recursive: true },
-  { dir: "scripts", recursive: false },
-];
-
-// 워커와 무관한(웹 전용) 파일 수정으로 발행이 막히지 않게 제외한다.
-const IGNORED_BASENAMES = new Set(["studio.mjs", "studio.d.mts"]);
-
 export interface WorkerFreshness {
   // stale = 워커보다 새로운 코드가 있음(재시작 필요)
   // fresh = 워커가 현재 코드로 돌고 있음
@@ -100,19 +91,22 @@ export function checkWorkerFreshness(options: WorkerFreshnessOptions = {}): Work
 
 function newestSourceFile(cwd: string): { file: string; mtimeMs: number } | null {
   let newest: { file: string; mtimeMs: number } | null = null;
-  for (const target of WATCHED) {
-    for (const file of walk(path.join(cwd, target.dir), target.recursive)) {
-      if (IGNORED_BASENAMES.has(path.basename(file))) continue;
-      if (!/\.(ts|tsx|mts|mjs)$/.test(file)) continue;
-      let mtimeMs: number;
-      try {
-        mtimeMs = fs.statSync(file).mtimeMs;
-      } catch {
-        continue;
-      }
-      if (!newest || mtimeMs > newest.mtimeMs) {
-        newest = { file: path.relative(cwd, file), mtimeMs };
-      }
+  // Literal subdirectories let the build tracer bound filesystem access.
+  const files = [
+    ...walk(path.join(cwd, "src/lib"), true),
+    path.join(cwd, "scripts/worker.ts"),
+    path.join(cwd, "envConfig.ts"),
+  ];
+  for (const file of files) {
+    if (!/\.(ts|tsx|mts|mjs)$/.test(file)) continue;
+    let mtimeMs: number;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (!newest || mtimeMs > newest.mtimeMs) {
+      newest = { file: path.relative(cwd, file), mtimeMs };
     }
   }
   return newest;

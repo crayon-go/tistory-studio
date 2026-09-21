@@ -122,7 +122,7 @@ export async function runEditorialReview(
       context: reviewContext,
       evaluation: initial,
       signal: input.signal,
-    }));
+    }), (reason) => reasons.push(reason));
     receiptAudit = baselineAudit;
     const previousBlocks = new Set(
       baselineAudit.findings.filter((finding) => finding.level === "block").map((finding) => finding.code)
@@ -259,12 +259,21 @@ function deterministicAudit(content: RepairContent, evidenceBundle: ContentEvide
   });
 }
 
-export function parseEditorialPatches(text: string): EditorialPatch[] {
+export function parseEditorialPatches(text: string, onInvalid?: (reason: string) => void): EditorialPatch[] {
   const raw = pickXmlTag(text, "patches");
   if (!raw) throw new Error("editorial repair response missing <patches>");
   const parsed = JSON.parse(raw) as unknown;
   if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 12) throw new Error("editorial patches must contain 1-12 operations");
-  return parsed.map(validatePatch);
+  const patches = parsed.flatMap((value, index) => {
+    try { return [validatePatch(value)]; }
+    catch (error) {
+      if (!onInvalid) throw error;
+      onInvalid(`patch ${index + 1} 형식 거부: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  });
+  if (patches.length === 0) throw new Error("유효한 편집 patch가 없습니다.");
+  return patches;
 }
 
 function validatePatch(value: unknown): EditorialPatch {
@@ -398,6 +407,8 @@ const REVIEW_SYSTEM_PROMPT = `당신은 생성 과정과 분리된 한국어 기
 각 항목을 1~5점으로 평가합니다: taskCompletion, factualDiscipline, titleAlignment, nonDeveloperFit, naturalness, structure.
 finding code는 다음만 사용합니다: ${EDITORIAL_FINDING_CODES.join(", ")}.
 PASS는 독자가 안전하게 실행할 수 있고 근거·제목·대상 독자·문체·구조 문제가 없을 때만 사용합니다. 자동 patch로 한 번에 고칠 수 있으면 REPAIRABLE, 외부 조사나 확인이 필요하면 RESEARCH_REQUIRED, 위험하거나 목적에 맞지 않으면 REJECTED입니다.
+특히 관찰을 원인의 증명으로 단정한 문장, 설정 이름 없이 확인만 요구하는 절차, 명령 대상/전제/예외 누락, 진행 중 중단을 완료 후 복구로 설명한 문장, 한도의 적용 단위 누락, 웹/앱/OS 범위 혼동, 인용이나 일부 문장 확인만으로 정확성을 보장하는 문장을 점검합니다. 제공된 발췌가 정확해도 누락된 문맥까지 확인했다는 뜻은 아닙니다. 확정할 근거가 부족하면 PASS를 주지 말고 필요한 검증을 구체적으로 적으세요.
+트러블슈팅은 진단 자체가 필요한 기능 제공자를 꺼버리는 경우를 반드시 점검합니다. 예를 들어 자동완성을 검사하면서 언어 확장도 끄는 Extension Bisect는 동일한 기준으로 단순 정상/실패를 판정할 수 없습니다. 필수 확장이 꺼진 경우의 중단 조건이나 대체 격리 절차가 없으면 verification_incomplete로 지적하세요. 자동완성 목록이 보인다는 사실과 필요한 언어의 메서드/속성 후보가 정상이라는 사실도 구분해야 하며, 단어/스니펫만 보이는 경우를 확인하지 않고 '큰 문제가 아니다'라고 안심시키면 원인 단정으로 지적하세요.
 반드시 <evaluation> 안에 JSON만 반환합니다. 형식: {"scores":{"taskCompletion":1,"factualDiscipline":1,"titleAlignment":1,"nonDeveloperFit":1,"naturalness":1,"structure":1},"findings":[{"code":"verification_incomplete","severity":"block","detail":"...","location":"..."}],"verdict":"PASS|REPAIRABLE|RESEARCH_REQUIRED|REJECTED","confidence":0.0}`;
 
 async function evaluateWithClaude(input: Parameters<EditorialReviewDependencies["evaluate"]>[0]): Promise<string> {
@@ -410,21 +421,27 @@ async function evaluateWithClaude(input: Parameters<EditorialReviewDependencies[
     system: REVIEW_SYSTEM_PROMPT,
     messages: [{ role: "user", content: `독자: ${input.context.intendedReader}\n검색 의도: ${input.context.searchIntent}\n검토 순서: ${input.sequence}\n\n근거 번들:\n${evidence}\n\n결정적 감사:\n${deterministic}\n\n<title>${input.content.title}</title>\n<meta>${input.content.metaDescription}</meta>\n<body>${input.content.bodyMd}</body>` }],
   }, input.signal ? { signal: input.signal } : undefined);
-  const block = response.content.find((item) => item.type === "text");
-  return block?.type === "text" ? block.text : "";
+  if (response.stop_reason === "max_tokens") throw new Error("편집 평가 응답이 토큰 한도로 잘렸습니다. 평가 완료로 처리하지 않습니다.");
+  const text = response.content.filter((item) => item.type === "text").map(item => item.text).join("\n");
+  if (!text.trim()) throw new Error(`편집 평가에 텍스트 응답이 없습니다 (stop_reason=${response.stop_reason}).`);
+  return text;
 }
 
 async function repairWithClaude(input: Parameters<EditorialReviewDependencies["repair"]>[0]): Promise<string> {
   const response = await anthropic().messages.create({
     model: DRAFT_MODEL_ID,
-    max_tokens: 4_000,
+    max_tokens: 8_000,
     output_config: DRAFT_OUTPUT_CONFIG,
     system: `당신은 편집 finding만 한 번 최소 수정하는 patch 생성기입니다. 전체 글을 다시 쓰지 않습니다. 기존의 지원되는 사실, 링크, 코드, 표, 헤딩과 순서를 보존합니다. 새 사실·수치·경험을 만들지 않습니다.
-<patches> 안에 JSON 배열만 반환합니다. operation은 replace_title, replace_meta, replace_text, delete_text, append_section, replace_section, delete_section, move_section_before 중 하나입니다. replace_text/delete_text는 정확한 짧은 원문 target을 사용합니다. 섹션 삭제는 targetHeading, 섹션 이동은 targetHeading과 beforeHeading을 사용합니다. 섹션 patch는 heading, markdown, replace_section이면 targetHeading을 사용합니다.`,
+<patches> 안에 JSON 배열만 반환합니다. operation은 replace_title, replace_meta, replace_text, delete_text, append_section, replace_section, delete_section, move_section_before 중 하나입니다. replace_text/delete_text는 정확한 짧은 원문 target을 사용합니다. 섹션 삭제는 targetHeading, 섹션 이동은 targetHeading과 beforeHeading을 사용합니다. 섹션 patch는 heading, markdown, replace_section이면 targetHeading을 사용합니다.
+응답 예: <patches>[{"operation":"replace_text","target":"정확한 원문 한 문장","replacement":"같은 문맥의 수정 문장"}]</patches>
+설명이나 계획을 먼저 쓰지 말고 <patches>로 시작하세요. 산문 한 문장의 교체에는 replace_text를 사용하고 줄바꿈·헤딩·표·코드 변경을 섞지 마세요. 필요한 단락을 추가하려면 replace_section으로 원문 구조를 보존한 섹션을 반환하세요.`,
     messages: [{ role: "user", content: `finding:\n${JSON.stringify(input.evaluation.findings)}\n\n허용 근거:\n${JSON.stringify(input.context.evidenceBundle.entries)}\n\n<title>${input.content.title}</title>\n<meta>${input.content.metaDescription}</meta>\n<body>${input.content.bodyMd}</body>` }],
   }, input.signal ? { signal: input.signal } : undefined);
-  const block = response.content.find((item) => item.type === "text");
-  return block?.type === "text" ? block.text : "";
+  if (response.stop_reason === "max_tokens") throw new Error("편집 수정 응답이 토큰 한도로 잘렸습니다. 불완전한 patch는 적용하지 않습니다.");
+  const text = response.content.filter((item) => item.type === "text").map(item => item.text).join("\n");
+  if (!text.trim()) throw new Error(`편집 수정에 텍스트 응답이 없습니다 (stop_reason=${response.stop_reason}).`);
+  return text;
 }
 
 export const defaultEditorialReviewDependencies: EditorialReviewDependencies = {

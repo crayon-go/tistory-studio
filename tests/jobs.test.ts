@@ -18,6 +18,7 @@ before(async () => {
 });
 
 beforeEach(() => {
+  dbMod.db().prepare("DELETE FROM rewrite_apply_attempts").run();
   dbMod.db().prepare("DELETE FROM jobs").run();
 });
 
@@ -124,6 +125,60 @@ describe("durable job queue", () => {
     assert.equal(jobs.completeJob(running.job.id, claim.lease_token, { tooLate: true }), false);
     assert.equal(jobs.failJob(running.job.id, claim.lease_token, "aborted", { retryable: true, nowMs: 102 }), "cancelled");
     assert.equal(jobs.getJob(running.job.id)?.status, "cancelled");
+  });
+
+  for (const cancelled of [false, true]) {
+    it(`reconciles a terminal ${cancelled ? "cancelled" : "exhausted"} rewrite lease without rerunning its handler`, () => {
+      const queued = jobs.enqueueJob("rewrite.apply", null, {
+        maxAttempts: cancelled ? 3 : 1, availableAtMs: 0, resourceKey: "tistory.write",
+      }).job;
+      const claim = jobs.claimJob({ id: queued.id, owner: "dead-worker", nowMs: 10, leaseMs: 10 });
+      assert.ok(claim);
+      const attemptId = Number(dbMod.db().prepare(`INSERT INTO rewrite_apply_attempts
+        (job_id, page, post_id, suggestion_revision, suggested_title, state, submission_token, diagnostics_dir)
+        VALUES (?, 'https://example.test/123', 123, 1, 'title', 'submitting', 'fence', 'evidence')`)
+        .run(queued.id).lastInsertRowid);
+      if (cancelled) jobs.requestJobCancellation(queued.id, "cancel", 11);
+      const expected = { requeued: 0, failed: cancelled ? 0 : 1, cancelled: cancelled ? 1 : 0 };
+      assert.deepEqual(jobs.recoverStaleJobs({ nowMs: 21 }), expected);
+      assert.equal(jobs.getJob(queued.id)?.status, cancelled ? "cancelled" : "failed");
+      const attempt = dbMod.db().prepare("SELECT state, last_error, submission_token, diagnostics_dir, applied_at FROM rewrite_apply_attempts WHERE id = ?").get(attemptId) as Record<string, unknown>;
+      assert.equal(attempt.state, "uncertain");
+      assert.match(String(attempt.last_error), /Worker lease expired/);
+      assert.equal(attempt.submission_token, "fence");
+      assert.equal(attempt.diagnostics_dir, "evidence");
+      assert.equal(attempt.applied_at, null);
+      assert.deepEqual(dbMod.db().prepare("SELECT COUNT(*) n FROM job_resource_leases").get(), { n: 0 });
+      assert.deepEqual(jobs.recoverStaleJobs({ nowMs: 22 }), { requeued: 0, failed: 0, cancelled: 0 });
+    });
+  }
+
+  it("rolls back terminal recovery when rewrite reconciliation cannot be persisted", () => {
+    const queued = jobs.enqueueJob("rewrite.apply", null, { availableAtMs: 0, resourceKey: "tistory.write" }).job;
+    const claim = jobs.claimJob({ id: queued.id, owner: "dead-worker", nowMs: 10, leaseMs: 10 });
+    assert.ok(claim);
+    dbMod.db().prepare(`INSERT INTO rewrite_apply_attempts
+      (job_id, page, post_id, suggestion_revision, suggested_title, state)
+      VALUES (?, 'https://example.test/123', 123, 1, 'title', 'submitting')`).run(queued.id);
+    dbMod.db().exec("CREATE TEMP TRIGGER reject_reconcile BEFORE UPDATE ON rewrite_apply_attempts BEGIN SELECT RAISE(ABORT, 'reconcile failure'); END;");
+    try {
+      assert.throws(() => jobs.recoverStaleJobs({ nowMs: 21 }), /reconcile failure/);
+      assert.equal(jobs.getJob(queued.id)?.status, "running");
+      assert.equal(jobs.getJob(queued.id)?.lease_token, claim.lease_token);
+      assert.deepEqual(dbMod.db().prepare("SELECT COUNT(*) n FROM job_resource_leases").get(), { n: 1 });
+      assert.deepEqual(dbMod.db().prepare("SELECT state FROM rewrite_apply_attempts").get(), { state: "submitting" });
+    } finally { dbMod.db().exec("DROP TRIGGER reject_reconcile"); }
+  });
+
+  it("retains uncertainty when a requeued submitting rewrite is cancelled before reclaim", () => {
+    const queued = jobs.enqueueJob("rewrite.apply", null, { availableAtMs: 0, maxAttempts: 2 }).job;
+    assert.ok(jobs.claimJob({ id: queued.id, owner: "dead-worker", nowMs: 10, leaseMs: 10 }));
+    dbMod.db().prepare(`INSERT INTO rewrite_apply_attempts
+      (job_id, page, post_id, suggestion_revision, suggested_title, state)
+      VALUES (?, 'https://example.test/123', 123, 1, 'title', 'submitting')`).run(queued.id);
+    assert.deepEqual(jobs.recoverStaleJobs({ nowMs: 21 }), { requeued: 1, failed: 0, cancelled: 0 });
+    assert.equal(jobs.requestJobCancellation(queued.id), "cancelled");
+    assert.deepEqual(dbMod.db().prepare("SELECT state FROM rewrite_apply_attempts").get(), { state: "uncertain" });
   });
 
   it("requeues retryable failures and terminates non-retryable failures", () => {

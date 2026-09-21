@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import {
+  ADSENSE_CLIENT_KEY,
   ADSENSE_IN_ARTICLE_SLOT_KEY,
   DAILY_PUBLISH_COUNT_KEY,
+  DEFAULT_ADSENSE_CLIENT,
   EXCLUDE_WEEKENDS_KEY,
   MAX_DAILY_PUBLISH_COUNT,
   MIN_DAILY_PUBLISH_COUNT,
@@ -26,6 +28,7 @@ const SETTING_FIELDS = [
   "dailyPublishCount",
   "publishMode",
   "excludeWeekends",
+  "adsenseClientId",
   "adsenseInArticleSlot",
 ] as const;
 
@@ -34,6 +37,7 @@ function settingsView() {
     dailyPublishCount: getDailyPublishCount(),
     publishMode: getPublishMode(),
     excludeWeekends: getScheduleExcludeWeekends(),
+    adsenseClientId: getSetting(ADSENSE_CLIENT_KEY) ?? DEFAULT_ADSENSE_CLIENT,
     adsenseInArticleSlot: getSetting(ADSENSE_IN_ARTICLE_SLOT_KEY),
     adsenseEnabled: getAdsenseConfig() !== null,
   };
@@ -87,6 +91,16 @@ export async function PUT(req: Request) {
     );
   }
   if (typeof body.excludeWeekends === "boolean") excludeWeekends = body.excludeWeekends;
+  let adsenseClientId: string | undefined;
+  if (body.adsenseClientId !== undefined) {
+    if (!isNullableString(body.adsenseClientId)) {
+      return apiError(400, "invalid_setting", "adsenseClientId must be a string or null.", "adsenseClientId");
+    }
+    adsenseClientId = (body.adsenseClientId ?? "").trim();
+    if (adsenseClientId && !/^ca-pub-\d{16}$/.test(adsenseClientId)) {
+      return apiError(400, "invalid_setting", "adsenseClientId must be ca-pub- followed by exactly 16 digits.", "adsenseClientId");
+    }
+  }
   let adsenseInArticleSlot: string | undefined;
   if (body.adsenseInArticleSlot !== undefined) {
     if (!isNullableString(body.adsenseInArticleSlot)) {
@@ -108,6 +122,17 @@ export async function PUT(req: Request) {
     }
     adsenseInArticleSlot = slot;
   }
+  // Explicit publisher updates must include their slot; legacy slot-only callers remain supported.
+  if (adsenseClientId !== undefined && (
+    adsenseInArticleSlot === undefined || Boolean(adsenseClientId) !== Boolean(adsenseInArticleSlot)
+  )) {
+    return apiError(
+      400,
+      "invalid_setting",
+      "Provide adsenseClientId and adsenseInArticleSlot together, or leave both blank to disable. Blank values are stored and do not restore the environment fallback.",
+      "adsenseInArticleSlot"
+    );
+  }
 
   db().transaction(() => {
     if (dailyPublishCount !== undefined) {
@@ -118,6 +143,10 @@ export async function PUT(req: Request) {
     }
     if (excludeWeekends !== undefined) {
       setSetting(EXCLUDE_WEEKENDS_KEY, excludeWeekends ? "1" : "0");
+    }
+    if (adsenseClientId !== undefined) {
+      // Persist blanks rather than deleting the override and reviving the environment publisher.
+      setSetting(ADSENSE_CLIENT_KEY, adsenseClientId);
     }
     if (adsenseInArticleSlot !== undefined) {
       setSetting(ADSENSE_IN_ARTICLE_SLOT_KEY, adsenseInArticleSlot);

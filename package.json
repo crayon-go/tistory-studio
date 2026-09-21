@@ -17,10 +17,11 @@
     "start": "next start -H 127.0.0.1 -p 3100",
     "typecheck": "tsc --noEmit",
     "lint": "eslint",
-    "test": "tsx --test tests/*.test.ts",
+    "test": "node scripts/test.mjs",
     "test:e2e": "tsx scripts/editor-smoke.ts",
     "verify:fast": "npm run typecheck && npm run lint && npm test",
-    "verify": "npm run verify:fast && npm run build",
+    "verify:traces": "tsx scripts/verify-traces.ts",
+    "verify": "npm run verify:fast && npm run build && npm run verify:traces",
     "verify:e2e": "npm run verify && npm run test:e2e",
     "seed": "tsx scripts/seed.ts",
     "tistory:login": "tsx scripts/tistory-login.ts",
@@ -28,21 +29,23 @@
     "tistory:captcha": "tsx scripts/tistory-captcha-status.ts",
     "tistory:verify-scheduled": "tsx scripts/tistory-verify-scheduled.ts",
     "tistory:diagnose-publish": "tsx scripts/tistory-diagnose-publish.ts",
+    "harvest:day": "tsx scripts/harvest-day.ts",
+    "harvest:monetize": "tsx scripts/harvest-monetize.ts",
     "backfill:urls": "tsx scripts/backfill-urls.ts"
   },
   "dependencies": {
     "@anthropic-ai/bedrock-sdk": "^0.29.1",
-    "@next/env": "16.2.10",
+    "@next/env": "16.3.5",
     "@tailwindcss/typography": "^0.5.19",
     "better-sqlite3": "^12.9.0",
     "clsx": "^2.1.1",
     "googleapis": "^171.4.0",
     "lucide-react": "^1.14.0",
-    "next": "16.2.10",
+    "next": "16.3.5",
     "playwright": "^1.60.0",
     "react": "19.2.4",
     "react-dom": "19.2.4",
-    "sharp": "^0.34.5",
+    "sharp": "^0.35.4",
     "tailwind-merge": "^3.6.0"
   },
   "devDependencies": {
@@ -52,9 +55,9 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.2.10",
+    "eslint-config-next": "16.3.5",
     "tailwindcss": "^4",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   }
 }

@@ -183,6 +183,9 @@ describe("publish worker", () => {
       upload: async () => { uploaded = true; return {}; },
       saveDraft: async (params) => {
         params.onProgress?.("임시저장 클릭", 90);
+        params.onSubmissionStart?.();
+        assert.equal(itemRow().status, "submitting");
+        assert.equal(itemRow().post_id, null);
         return { draftSequence: 77 };
       },
     });
@@ -216,7 +219,7 @@ describe("publish worker", () => {
     const handler = makeHandler({
       // 발행 경로만 막히는 플래그이므로 임시저장 배치는 그대로 진행돼야 한다.
       checkCaptcha: async () => ({ flagged: true, detail: "needCaptcha=true" }),
-      saveDraft: async () => ({ draftSequence: 78 }),
+      saveDraft: async (params) => { params.onSubmissionStart?.(); return { draftSequence: 78 }; },
     });
     const result = await handler(context) as { scheduled: number };
     assert.equal(result.scheduled, 1);
@@ -226,7 +229,7 @@ describe("publish worker", () => {
   it("keeps a draft-mode item out of the next batch until the human handoff", async () => {
     dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
     insertReadyDraft();
-    const handler = makeHandler({ saveDraft: async () => ({ draftSequence: 79 }) });
+    const handler = makeHandler({ saveDraft: async (params) => { params.onSubmissionStart?.(); return { draftSequence: 79 }; } });
     await handler(await claimedContext());
     // topic은 여전히 ready지만 임시저장함에 이미 글이 있으므로 다시 잡히면 중복이 된다.
     const plan = await batchMod.buildPublishPlan(new Date("2026-07-11T12:00:00+09:00"));
@@ -250,6 +253,84 @@ describe("publish worker", () => {
     await assert.rejects(() => handler(first), /자동 재시도하지 않습니다/);
     assert.equal(called, false);
     assert.equal(itemRow().status, "uncertain");
+  });
+
+  it("does not retry an unknown draft save, including a subsequent worker invocation", async () => {
+    dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+    insertReadyDraft();
+    const context = await claimedContext();
+    let calls = 0;
+    const handler = makeHandler({ saveDraft: async (params) => {
+      calls++;
+      params.onSubmissionStart?.();
+      throw new Error("draft response lost");
+    } });
+    await assert.rejects(() => handler(context), /임시저장 요청 후 결과/);
+    assert.equal(itemRow().status, "uncertain");
+    assert.equal(itemRow().post_id, null);
+    await assert.rejects(() => handler(context), /자동 재시도하지 않습니다/);
+    assert.equal(calls, 1);
+    assert.equal((await batchMod.buildPublishPlan()).total, 0);
+  });
+
+  it("recovers a crashed draft submission without creating a post or re-uploading", async () => {
+    dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+    insertReadyDraft();
+    const context = await claimedContext();
+    dbMod.db().prepare("UPDATE publish_job_items SET status = 'submitting'").run();
+    const handler = makeHandler({ saveDraft: async () => { assert.fail("must not retry"); } });
+    await assert.rejects(() => handler(context), /자동 재시도하지 않습니다/);
+    assert.equal(itemRow().status, "uncertain");
+    assert.equal(itemRow().post_id, null);
+  });
+
+  it("keeps a draft with an invalid success response uncertain", async () => {
+    dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+    insertReadyDraft();
+    const context = await claimedContext();
+    const handler = makeHandler({ saveDraft: async (params) => { params.onSubmissionStart?.(); return {}; } });
+    await assert.rejects(() => handler(context), /임시저장 번호/);
+    assert.equal(itemRow().status, "uncertain");
+  });
+
+  it("does not treat a post-click draft captcha observation as proof of absence", async () => {
+    const { TistoryPublishError } = await import("../src/lib/tistory-publish");
+    dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+    insertReadyDraft();
+    const context = await claimedContext();
+    const handler = makeHandler({ saveDraft: async (params) => {
+      params.onSubmissionStart?.();
+      throw new TistoryPublishError("captcha after unknown response", "draft", null, true);
+    } });
+    await assert.rejects(() => handler(context), /임시저장 요청 후 결과/);
+    assert.equal(itemRow().status, "uncertain");
+  });
+
+  it("does not persist a success sequence if the job lease is lost before confirmation", async () => {
+    dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+    insertReadyDraft();
+    const context = await claimedContext();
+    const handler = makeHandler({ saveDraft: async (params) => {
+      params.onSubmissionStart?.();
+      dbMod.db().prepare("UPDATE jobs SET lease_token = 'new-owner' WHERE id = ?").run(context.job.id);
+      return { draftSequence: 88 };
+    } });
+    await assert.rejects(() => handler(context), /임시저장 완료 상태/);
+    assert.equal(itemRow().status, "uncertain");
+    assert.equal((dbMod.db().prepare("SELECT tistory_draft_sequence FROM drafts").get() as { tistory_draft_sequence: number | null }).tistory_draft_sequence, null);
+  });
+
+  it("surfaces a crashed submission when stale-job recovery exhausts attempts", async () => {
+    dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+    insertReadyDraft();
+    const context = await claimedContext();
+    dbMod.db().prepare("UPDATE publish_job_items SET status = 'submitting' WHERE job_id = ?").run(context.job.id);
+    dbMod.db().prepare("UPDATE jobs SET max_attempts = attempts WHERE id = ?").run(context.job.id);
+    jobs.recoverStaleJobs({ nowMs: Date.now() + 200_000, ids: [context.job.id] });
+    assert.equal(jobs.getJob(context.job.id)?.status, "failed");
+    const batch = batchMod.getActivePublishBatch();
+    assert.equal(batch?.items[0].status, "uncertain");
+    assert.equal(batch?.items[0].postId, null);
   });
 });
 

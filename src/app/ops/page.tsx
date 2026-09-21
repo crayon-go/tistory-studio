@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Archive, ArrowLeft, RefreshCw, Trash2 } from "lucide-react";
 import { FailuresTable, JobsTable } from "@/components/OpsTables";
+import AdSenseSettings from "@/components/AdSenseSettings";
 import type {
   BackupInfo,
   BackupVerification,
@@ -15,6 +16,8 @@ import type {
   OperationsStatus,
 } from "@/lib/ops-types";
 import { cancelOpsJob, listOpsJobs, retryOpsJob } from "@/lib/client-api";
+import { promptPublishResolution } from "@/components/PublishBar";
+import type { PublishBatchView } from "@/lib/publish-batch";
 
 interface OpsSummary {
   fetchedAt: string;
@@ -464,34 +467,36 @@ export default function OpsPage() {
     outcome: "confirmed_scheduled" | "confirmed_absent"
   ) {
     if (resolvingPublishItemId !== null) return;
-    if (outcome === "confirmed_absent" && !window.confirm(
-      `'${row.title}'이 티스토리 예약/임시저장 목록에 없음을 직접 확인했나요?\n\n미등록으로 확정하면 다시 발행대기가 됩니다.`
-    )) return;
-    const note = window.prompt(
-      outcome === "confirmed_scheduled"
-        ? "확인한 예약 시각과 근거를 입력하세요."
-        : "미등록을 확인한 위치와 근거를 입력하세요."
-    );
-    if (!note?.trim()) return;
-    const url = outcome === "confirmed_scheduled"
-      ? window.prompt("확인된 글 URL이 있으면 입력하세요. 아직 없으면 비워 두세요.", row.tistory_url ?? "")
-      : null;
-    if (url === null && outcome === "confirmed_scheduled") return;
     setResolvingPublishItemId(row.id);
     setVerifyMessage(null);
     setError(null);
     try {
+      // Summary omits mode/fence metadata. Read the existing batch endpoint rather
+      // than infer draft saving from a missing URL or change the summary contract.
+      const batchResponse = await fetch(`/api/publish/batches/${row.job_id}`, { cache: "no-store" });
+      if (!batchResponse.ok) throw new Error(`HTTP ${batchResponse.status}`);
+      const { batch } = await batchResponse.json() as { batch: PublishBatchView | null };
+      const item = batch?.items.find((entry) => entry.id === row.id);
+      if (!batch || !item || !["succeeded", "failed", "cancelled"].includes(batch.status)) {
+        throw new Error("종료된 배치의 발행 항목을 확인하지 못했습니다. 새로고침 후 다시 확인하세요.");
+      }
+      const actualOutcome = outcome === "confirmed_scheduled" && item.mode === "draft" && item.handoffAt === null
+        ? "confirmed_draft" : outcome;
+      const input = promptPublishResolution(item, actualOutcome);
+      if (!input) return;
       const res = await fetch(`/api/publish/items/${row.id}/resolution`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ outcome, note: note.trim(), url: url?.trim() || null }),
+        body: JSON.stringify(input),
       });
       const result = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(result.error ?? `HTTP ${res.status}`);
       setVerifyMessage(
-        outcome === "confirmed_scheduled"
+        actualOutcome === "confirmed_draft"
+          ? `임시저장을 확인했습니다. Studio의 사람이 발행할 대기열에서 이어서 처리하세요: ${row.title}`
+          : actualOutcome === "confirmed_scheduled"
           ? `예약 등록을 수동 확인했습니다: ${row.title}`
-          : `미등록을 수동 확인하고 발행대기로 되돌렸습니다: ${row.title}`
+          : `임시저장함과 글 목록 모두 없음을 확인하고 발행대기로 되돌렸습니다: ${row.title}`
       );
       await loadSummary();
       await loadJobs();
@@ -514,7 +519,6 @@ export default function OpsPage() {
         checked?: number;
         verified?: number;
         remaining?: number;
-        indexRequested?: number;
         error?: string;
       };
       if (!res.ok) throw new Error(result.error ?? `HTTP ${res.status}`);
@@ -528,12 +532,8 @@ export default function OpsPage() {
         await loadJobs();
         return;
       }
-      const indexNote =
-        result.indexRequested && result.indexRequested > 0
-          ? ` · 구글 색인 요청 ${result.indexRequested}개.`
-          : "";
       setVerifyMessage(
-        `검증 ${result.checked ?? 0}개 중 ${result.verified ?? 0}개를 발행 완료로 전환했습니다. 남은 대기 ${result.remaining ?? 0}개.${indexNote}`
+        `검증 ${result.checked ?? 0}개 중 ${result.verified ?? 0}개를 발행 완료로 전환했습니다. 남은 대기 ${result.remaining ?? 0}개.`
       );
       await loadSummary();
     } catch (err) {
@@ -664,6 +664,7 @@ export default function OpsPage() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-5 py-6 sm:px-6">
+        <AdSenseSettings />
         {error && (
           <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
             {error}
@@ -1221,9 +1222,10 @@ function UnresolvedPublishItemsTable({
   return (
     <div className="space-y-2">
       <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
-        자동 제출 후 결과를 확인하지 못한 항목입니다. 티스토리 관리자에서 제목과 예약 시각을 직접 대조한 뒤 한 가지 결과만 확정하세요.
+        임시저장함과 전체 글 목록(예약/공개/비공개)을 모두 직접 확인하세요. 임시저장은 번호를 확인해 인계 대기열로 복구합니다.
+        발행 의도가 없는 복구 항목의 예약 확인에는 실제 URL과 시각이 필요합니다. 두 목록 모두 없을 때만 다시 발행대기로 돌리세요.
       </div>
-      <div className="overflow-hidden rounded-lg border border-amber-200 bg-white dark:border-amber-900 dark:bg-zinc-900">
+      <div className="overflow-x-auto rounded-lg border border-amber-200 bg-white dark:border-amber-900 dark:bg-zinc-900">
         <table className="w-full text-xs">
           <thead className="bg-amber-50 text-left text-[10px] uppercase tracking-wide text-amber-700 dark:bg-amber-950 dark:text-amber-300">
             <tr>
@@ -1235,7 +1237,7 @@ function UnresolvedPublishItemsTable({
           </thead>
           <tbody>
             {rows.map((row) => {
-              const terminal = row.job_status === "failed" || row.job_status === "cancelled";
+              const terminal = ["succeeded", "failed", "cancelled"].includes(row.job_status);
               return (
                 <tr key={row.id} className="border-t border-amber-100 align-top dark:border-amber-900">
                   <td className="px-3 py-2">
@@ -1249,16 +1251,16 @@ function UnresolvedPublishItemsTable({
                     {row.diagnostics_dir && <div className="mt-1 break-all font-mono text-[10px] text-zinc-400">{row.diagnostics_dir}</div>}
                   </td>
                   <td className="px-3 py-2">
-                    <div className="flex justify-end gap-2">
+                    <div className="flex flex-wrap justify-end gap-2">
                       <button onClick={() => onResolve(row, "confirmed_scheduled")}
                         disabled={!terminal || resolvingItemId !== null}
                         className="rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50">
-                        {resolvingItemId === row.id ? "처리 중" : "예약 확인"}
+                        {resolvingItemId === row.id ? "처리 중" : "저장/예약 확인"}
                       </button>
                       <button onClick={() => onResolve(row, "confirmed_absent")}
                         disabled={!terminal || resolvingItemId !== null}
                         className="rounded-md border border-amber-400 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:text-amber-200 dark:hover:bg-amber-950">
-                        미등록 확인
+                        두 목록 모두 없음
                       </button>
                     </div>
                     {!terminal && <div className="mt-1 text-right text-[10px] text-zinc-400">작업 종료 대기</div>}

@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import sharp from "sharp";
+import sharp, { type Metadata } from "sharp";
 import type { ThumbnailValidation } from "./thumbnails-types";
 
-export const THUMBNAIL_VALIDATOR_VERSION = "thumbnail-validator-v1";
+export const THUMBNAIL_VALIDATOR_VERSION = "thumbnail-validator-v2";
 export const THUMBNAIL_WIDTH = 1536;
 export const THUMBNAIL_HEIGHT = 1024;
 export const THUMBNAIL_MIN_BYTES = 50_000;
 export const THUMBNAIL_MAX_BYTES = 5_000_000;
 const MIN_ENTROPY = 2.5;
 const MIN_VARIANCE = 80;
+const MIN_FOREGROUND_CONTRAST = 25;
+const MIN_FOREGROUND_AREA = 0.03;
 const MAX_OCR_CHARS = 24;
 
 export class ThumbnailValidationError extends Error {
@@ -29,14 +31,17 @@ export async function validateThumbnailBuffer(
     );
   }
 
-  let metadata: sharp.Metadata;
+  let metadata: Metadata;
   let pixels: Buffer;
   try {
     const image = sharp(buffer, { failOn: "error" });
     metadata = await image.metadata();
     pixels = await image
       .clone()
-      .resize(256, 171, { fit: "fill" })
+      // Exclude the bottom 12% before resampling so branding cannot rescue a blank canvas.
+      .extract({ left: 0, top: 0, width: metadata.width!, height: Math.floor(metadata.height! * 0.88) })
+      .resize(256, 150, { fit: "fill" })
+      .toColourspace("srgb")
       .removeAlpha()
       .raw()
       .toBuffer();
@@ -72,15 +77,23 @@ export async function validateThumbnailBuffer(
   const mean = sum / samples;
   const variance = sumSquares / samples - mean * mean;
   let entropy = 0;
-  for (const count of histogram) {
+  let background = 0;
+  for (let luminance = 1; luminance < histogram.length; luminance++) {
+    if (histogram[luminance] > histogram[background]) background = luminance;
+  }
+  let foreground = 0;
+  for (let luminance = 0; luminance < histogram.length; luminance++) {
+    const count = histogram[luminance];
     if (count === 0) continue;
     const probability = count / samples;
     entropy -= probability * Math.log2(probability);
+    if (Math.abs(luminance - background) >= MIN_FOREGROUND_CONTRAST) foreground += count;
   }
   if (!Number.isFinite(variance) || variance < MIN_VARIANCE) {
     throw new ThumbnailValidationError(`blank/low-variance image: ${variance.toFixed(2)}`);
   }
-  if (!Number.isFinite(entropy) || entropy < MIN_ENTROPY) {
+  // Few-color diagrams have low entropy but still contain substantial contrasting foreground.
+  if (!Number.isFinite(entropy) || (entropy < MIN_ENTROPY && foreground / samples < MIN_FOREGROUND_AREA)) {
     throw new ThumbnailValidationError(`blank/low-entropy image: ${entropy.toFixed(2)}`);
   }
 

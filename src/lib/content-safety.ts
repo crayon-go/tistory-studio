@@ -50,7 +50,7 @@ interface AuditInput {
 }
 
 const EMPIRICAL_FIRST_PERSON_PATTERNS = [
-  /(?:저는|제가|저도|제\s*경험(?:상|으로)?)\s*.{0,80}?(?:써\s*보|사용|설치|실행|측정|확인|테스트|겪|막혔|실패|성공|해결|걸렸|시도|바꿨|만들었|헷갈렸|발견|느꼈|알게)/g,
+  /(?<![\p{L}\p{N}_])(?:저는|제가|저도|제\s*경험(?:상|으로)?)\s*.{0,80}?(?:써\s*보|사용|설치|실행|측정|확인|테스트|겪|막혔|실패|성공|해결|걸렸|시도|바꿨|만들었|헷갈렸|발견|느꼈|알게)/gu,
   /직접\s*.{0,30}?(?:써\s*봤|사용해?\s*봤|설치해?\s*봤|실행해?\s*봤|측정했|확인했|테스트했|겪었|막혔|실패했|성공했|해결했|걸렸|시도했|바꿨|만들었|발견했|느꼈)/g,
 ];
 const HIGH_RISK_PATTERNS: Array<{ code: string; label: string; re: RegExp }> = [
@@ -67,7 +67,9 @@ export function auditContentSafety(input: AuditInput): ContentSafetyAudit {
     ? parseEvidenceBundle(input.evidenceBundle)
     : input.evidenceBundle ?? null;
   const strict = input.strict ?? bundle?.policyVersion === CONTENT_POLICY_VERSION;
-  const evidenceText = (bundle?.entries ?? []).map((entry) => entry.fact).join("\n").toLowerCase();
+  const evidenceText = (bundle?.entries ?? [])
+    .filter((entry) => entry.type === "OFFICIAL_SOURCE" || entry.type === "AUTHOR_EVIDENCE")
+    .map((entry) => entry.fact).join("\n").toLowerCase();
   const hasAuthorEvidence = (bundle?.entries ?? []).some((entry) => entry.type === "AUTHOR_EVIDENCE");
   const body = input.bodyMd ?? "";
   const searchable = `${input.title}\n${input.metaDescription ?? ""}\n${body}`;
@@ -88,7 +90,11 @@ export function auditContentSafety(input: AuditInput): ContentSafetyAudit {
     });
   }
 
-  const prose = withoutCodeFences(searchable);
+  // Link destinations identify sources; their date/version path segments are not prose claims.
+  // Keep the visible label so an unsupported date written as link text is still checked.
+  const prose = withoutCodeFences(searchable)
+    .replace(/\]\((?:[^()\\]|\\.)*\)/g, "]")
+    .replace(/https?:\/\/[^\s<>]+/g, "");
   for (const pattern of HIGH_RISK_PATTERNS) {
     const claims = unique(prose.match(pattern.re) ?? []);
     const unsupported = claims.filter((claim) => !evidenceSupports(claim, evidenceText));
@@ -334,15 +340,21 @@ function alignmentFindings(
   return findings;
 }
 
-function evidenceSupports(claim: string, evidenceText: string): boolean {
+export function evidenceSupports(claim: string, evidenceText: string): boolean {
   const normalized = normalizeClaim(claim);
-  return normalized.length > 0 && normalizeClaim(evidenceText).includes(normalized);
+  if (!normalized) return false;
+  const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Numeric claims must not match the tail of 120, 1.20, or v12.0.
+  const numeric = /\d/.test(normalized);
+  const pattern = new RegExp(`${numeric ? "(?<![\\d.])" : ""}${escaped}${/\d$/.test(normalized) ? "(?![\\d.])" : ""}`);
+  return evidenceText.split("\n").some((fact) => pattern.test(normalizeClaim(fact)));
 }
 
 function normalizeClaim(value: string): string {
   return value
     .toLowerCase()
-    .replace(/[,\s]/g, "")
+    .replace(/(?<=\d),(?=\d{3}(?:\D|$))/g, "")
+    .replace(/\s/g, "")
     .replace(/약|대략|정도|가량|까지|이상|이하|제공|무료|한도|제한|지원|호출|사용자/g, "");
 }
 

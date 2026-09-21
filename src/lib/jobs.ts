@@ -62,6 +62,11 @@ export type CancellationResult = "cancelled" | "requested" | "terminal" | "not_f
 export type FailureResult = "pending" | "failed" | "cancelled" | "lost";
 
 const DEFAULT_LEASE_MS = 60_000;
+// Only these jobs have no feature-owned cancellation/retry state to repair.
+export function supportsGenericJobControl(type: string): boolean {
+  return ["publish.verify", "strategy.measure", "rewrite.measure"].includes(type);
+}
+
 const JOB_COLUMNS = `id, type, status, payload, result, error, queue_version,
   idempotency_key, available_at_ms, attempts, max_attempts, lease_owner,
   lease_token, lease_expires_at_ms, heartbeat_at_ms, progress,
@@ -300,6 +305,7 @@ export function requestJobCancellation(
              error = COALESCE(error, ?), updated_at = datetime('now') WHERE id = ? AND status = 'pending'`
         )
         .run(nowMs, nowMs, reason, id);
+      reconcileTerminatedRewrite(conn, id, reason);
       conn.prepare("DELETE FROM job_resource_leases WHERE job_id = ?").run(id);
       return "cancelled" as const;
     }
@@ -426,8 +432,19 @@ function finishJob(
        WHERE id = ? AND status = 'running' AND lease_token = ?`
     )
     .run(status, error, nowMs, id, leaseToken);
-  if (result.changes === 1) releaseResourceLease(conn, id, leaseToken);
+  if (result.changes === 1) {
+    reconcileTerminatedRewrite(conn, id, error);
+    releaseResourceLease(conn, id, leaseToken);
+  }
   return result.changes === 1;
+}
+
+function reconcileTerminatedRewrite(conn: Database.Database, jobId: number, error: string) {
+  conn.prepare(
+    `UPDATE rewrite_apply_attempts SET state = 'uncertain',
+       last_error = COALESCE(last_error, ?), updated_at = datetime('now')
+     WHERE job_id = ? AND state = 'submitting'`
+  ).run(`Submission outcome is unknown: ${error}`, jobId);
 }
 
 function acquireResourceLease(

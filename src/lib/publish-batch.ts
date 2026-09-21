@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { insertInArticleAds } from "./article-enhance";
+import type { BodyImageSlot } from "./article-layout";
 import {
   db,
   getAdsenseConfig,
@@ -13,6 +14,7 @@ import { enqueueJob, getJob, requestJobCancellation, type JobRecord } from "./jo
 import { buildPublishHtml, publishHardBlocks, publishPlanChecks, publishPlanIssues, type PublishPlanCheck } from "./publish-plan";
 import { computeSchedule, type ReadyItem } from "./publish-schedule";
 import { collectBodyImages, ensureSelectedThumbnailValid } from "./thumbnail-cache";
+import type { PublishResolutionOutcome } from "./publish-resolution";
 
 export const PUBLISH_JOB_TYPE = "publish.run";
 export const PUBLISH_HOME_TOPIC = "IT 인터넷";
@@ -80,7 +82,7 @@ export interface PublishUploadSnapshot {
   scheduledAt: string;
   homeTopic: string;
   // 본문 삽화 — 없을 수 있다(생성 실패·구형 초안). 대표 이미지만으로도 발행 가능.
-  bodyImages?: { path: string; alt: string; hash: string }[];
+  bodyImages?: { path: string; alt: string; hash: string; slot?: BodyImageSlot }[];
 }
 
 export interface PublishPlanItem {
@@ -129,7 +131,7 @@ export interface PublishBatchItemView {
   url: string | null;
   diagnosticsDir: string | null;
   error: string | null;
-  resolutionOutcome: "confirmed_scheduled" | "confirmed_absent" | null;
+  resolutionOutcome: PublishResolutionOutcome | null;
   resolutionNote: string | null;
   resolvedAt: string | null;
   resolvedBy: string | null;
@@ -148,6 +150,7 @@ export interface PublishBatchView {
   completed: number;
   unresolved: number;
   resolvedScheduled: number;
+  resolvedDraft: number;
   resolvedAbsent: number;
   // 임시저장까지 끝났고 사람이 발행하기를 기다리는 항목 수.
   awaitingHandoff: number;
@@ -270,7 +273,7 @@ function countAwaitingHandoff(conn: Database.Database): number {
     `SELECT COUNT(*) AS count FROM publish_job_items
      WHERE mode = 'draft'
        AND (
-         status IN ('pending', 'running')
+         status IN ('pending', 'running', 'submitting', 'uncertain')
          OR (status = 'scheduled' AND handoff_at IS NULL)
        )`
   ).get() as { count: number };
@@ -336,6 +339,7 @@ export async function enqueuePublishBatch(now = new Date()): Promise<{ batch: Pu
 
 export function getActivePublishBatch(): PublishBatchView | null {
   const conn = db();
+  releaseOrphanedItems(conn);
   const job = activePublishJob(conn);
   if (job) return getPublishBatch(job.id, conn);
   // 미해결 '확인 필요'가 남은 배치는 종료됐어도 화면에 계속 띄워 사람 판정을 받는다.
@@ -357,6 +361,7 @@ export function getActivePublishBatch(): PublishBatchView | null {
 
 export function getPublishBatch(id: number, conn: Database.Database = db()): PublishBatchView | null {
   if (!Number.isInteger(id) || id <= 0) return null;
+  releaseOrphanedItems(conn);
   const job = getJobFrom(conn, id);
   if (!job || job.type !== PUBLISH_JOB_TYPE || job.queue_version !== 1) return null;
   const rows = conn.prepare(
@@ -389,7 +394,8 @@ export function getPublishBatch(id: number, conn: Database.Database = db()): Pub
     url: row.tistory_url,
     diagnosticsDir: row.diagnostics_dir,
     error: row.error,
-    resolutionOutcome: row.resolution_outcome,
+    resolutionOutcome: row.resolution_outcome === "confirmed_scheduled" && row.resolution_note?.startsWith("confirmed_draft: ")
+      ? "confirmed_draft" as const : row.resolution_outcome,
     resolutionNote: row.resolution_note,
     resolvedAt: row.resolved_at,
     resolvedBy: row.resolved_by,
@@ -407,6 +413,7 @@ export function getPublishBatch(id: number, conn: Database.Database = db()): Pub
     completed: items.filter((item) => ["scheduled", "failed", "cancelled", "uncertain"].includes(item.status)).length,
     unresolved: items.filter((item) => item.status === "uncertain" && item.resolutionOutcome === null).length,
     resolvedScheduled: items.filter((item) => item.resolutionOutcome === "confirmed_scheduled").length,
+    resolvedDraft: items.filter((item) => item.resolutionOutcome === "confirmed_draft").length,
     resolvedAbsent: items.filter((item) => item.resolutionOutcome === "confirmed_absent").length,
     awaitingHandoff: items.filter(
       (item) => item.mode === "draft" && item.status === "scheduled" && item.handoffAt === null
@@ -478,23 +485,42 @@ export function cancelPublishBatch(id: number): "cancelled" | "requested" | "ter
  * 빼버린다 — 화면의 '발행대기 N개'는 그대로인데 배치에는 아무것도 안 잡히는 원인.
  *
  * 이 항목들은 티스토리에 아무것도 보내지 않았으므로(fence=post_id 없음) 되돌릴 외부 효과가
- * 없다. cancelled로 닫아 초안을 다음 배치에 풀어준다. post_id가 있는 항목은 제출 흔적이
- * 있으니 건드리지 않고 사람 확인(uncertain 해결)에 맡긴다.
+ * 없다. cancelled로 닫아 초안을 다음 배치에 풀어준다. submitting 상태 또는 post_id가
+ * 있는 항목은 uncertain으로 전환하여 원격 결과 확인 전까지 재시도를 막는다.
  */
-function releaseOrphanedItems(conn: Database.Database): number {
-  return conn.prepare(
-    `UPDATE publish_job_items
-        SET status = 'cancelled', step = '중단된 배치 정리', progress = 100,
-            error = COALESCE(error, '이전 배치가 종료되어 발행되지 않았습니다.'),
-            finished_at = datetime('now'), updated_at = datetime('now')
-      WHERE status IN ('pending', 'running')
-        AND post_id IS NULL
-        AND EXISTS (
-          SELECT 1 FROM jobs j
-           WHERE j.id = publish_job_items.job_id
-             AND j.status IN ('succeeded', 'failed', 'cancelled')
-        )`
-  ).run().changes;
+export function releaseOrphanedItems(conn: Database.Database): number {
+  return conn.transaction(() => {
+    conn.prepare(`UPDATE publish_job_items SET cleared_at = NULL
+      WHERE status = 'uncertain' AND resolution_outcome IS NULL AND cleared_at IS NOT NULL`).run();
+    const fenced = conn.prepare(
+      `UPDATE publish_job_items
+          SET status = 'uncertain', step = '결과 확인 필요', progress = 100,
+              error = COALESCE(error, '제출 중 배치가 종료되었습니다. 원격 결과를 직접 확인하세요.'),
+              finished_at = datetime('now'), updated_at = datetime('now')
+        WHERE (status = 'submitting' OR (status IN ('pending', 'running') AND post_id IS NOT NULL))
+          AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = publish_job_items.job_id
+                      AND j.status IN ('succeeded', 'failed', 'cancelled'))`
+    ).run().changes;
+    conn.prepare(
+      `UPDATE posts SET schedule_verification_detail = 'uncertain: batch ended during submission'
+       WHERE cancelled_at IS NULL AND id IN (
+         SELECT post_id FROM publish_job_items WHERE status = 'uncertain'
+       ) AND schedule_verification_detail = 'publishing'`
+    ).run();
+    return fenced + conn.prepare(
+      `UPDATE publish_job_items
+          SET status = 'cancelled', step = '중단된 배치 정리', progress = 100,
+              error = COALESCE(error, '이전 배치가 종료되어 발행되지 않았습니다.'),
+              finished_at = datetime('now'), updated_at = datetime('now')
+        WHERE status IN ('pending', 'running')
+          AND post_id IS NULL
+          AND EXISTS (
+            SELECT 1 FROM jobs j
+             WHERE j.id = publish_job_items.job_id
+               AND j.status IN ('succeeded', 'failed', 'cancelled')
+          )`
+    ).run().changes;
+  })();
 }
 
 function readyRows(conn: Database.Database): ReadyRow[] {
@@ -530,8 +556,9 @@ function occupiedSchedule(conn: Database.Database): Date[] {
     `SELECT scheduled_at FROM posts WHERE scheduled_at IS NOT NULL AND cancelled_at IS NULL
      UNION ALL
      SELECT scheduled_at FROM publish_job_items
-      WHERE status IN ('pending', 'running', 'submitting', 'uncertain')
-         OR (mode = 'draft' AND status = 'scheduled' AND handoff_at IS NULL)`
+       WHERE post_id IS NULL AND (
+         status IN ('pending', 'running', 'submitting', 'uncertain')
+         OR (mode = 'draft' AND status = 'scheduled' AND handoff_at IS NULL))`
   ).all() as { scheduled_at: string }[];
   return rows.map((row) => new Date(row.scheduled_at)).filter((date) => !Number.isNaN(date.getTime()));
 }

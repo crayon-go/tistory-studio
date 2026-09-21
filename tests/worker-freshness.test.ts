@@ -103,6 +103,55 @@ describe("worker freshness", () => {
     fs.rmSync(repo, { recursive: true, force: true });
   });
 
+  it("detects nested worker source changes within src/lib", () => {
+    const repo = makeRepo();
+    try {
+      const now = Date.UTC(2026, 6, 31, 10, 0, 0);
+      touch(path.join(repo, "src/lib/publish-worker.ts"), now - 600_000);
+      touch(path.join(repo, "scripts/worker.ts"), now - 600_000);
+      fs.mkdirSync(path.join(repo, "src/lib/nested"));
+      const nested = path.join(repo, "src/lib/nested/processor.ts");
+      fs.writeFileSync(nested, "// changed");
+      touch(nested, now);
+      writeWorkerStatus(now - 60_000, now);
+      const result = freshnessMod.checkWorkerFreshness({ cwd: repo, nowMs: now });
+      assert.equal(result.state, "stale");
+      assert.equal(result.newestFile, path.join("src", "lib", "nested", "processor.ts"));
+    } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it("ignores unrelated roots, non-source files, and nested scripts", () => {
+    const repo = makeRepo();
+    try {
+      const now = Date.UTC(2026, 6, 31, 10, 0, 0);
+      touch(path.join(repo, "src/lib/publish-worker.ts"), now - 600_000);
+      touch(path.join(repo, "scripts/worker.ts"), now - 600_000);
+      for (const relative of ["build/output.ts", "tests/case.ts", "docs/guide.ts", "src/app/page.tsx", "scripts/editor-smoke.ts", "scripts/content-canary.ts", "scripts/nested/helper.ts", "src/lib/notes.json"]) {
+        const file = path.join(repo, relative);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, "unrelated");
+        touch(file, now);
+      }
+      writeWorkerStatus(now - 60_000, now);
+      assert.equal(freshnessMod.checkWorkerFreshness({ cwd: repo, nowMs: now }).state, "fresh");
+    } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it("detects changes to the worker environment loader", () => {
+    const repo = makeRepo();
+    try {
+      const now = Date.UTC(2026, 6, 31, 10, 0, 0);
+      touch(path.join(repo, "src/lib/publish-worker.ts"), now - 600_000);
+      touch(path.join(repo, "scripts/worker.ts"), now - 600_000);
+      fs.writeFileSync(path.join(repo, "envConfig.ts"), "// changed loader");
+      touch(path.join(repo, "envConfig.ts"), now);
+      writeWorkerStatus(now - 60_000, now);
+      const result = freshnessMod.checkWorkerFreshness({ cwd: repo, nowMs: now });
+      assert.equal(result.state, "stale");
+      assert.equal(result.newestFile, "envConfig.ts");
+    } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+  });
+
   it("reports not_running when there is no worker heartbeat", () => {
     const repo = makeRepo();
     const now = Date.UTC(2026, 6, 31, 10, 0, 0);

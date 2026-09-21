@@ -11,10 +11,20 @@
 ```
 
 1. **주제 추천**: 트렌드·GSC 데이터 + LLM으로 카테고리별 신규 글감 추천 (오늘 날짜 기준 시의성 반영)
-2. **초안 생성**: 토픽 → LLM 본문 생성 → 메인 이미지(gpt-image) 1장 생성. 발행 후보를 **체크박스로 다중 선택해 동시 2개씩** 일괄 생성 가능
+2. **초안 생성**: 토픽 → LLM 본문 생성 → 대표 이미지 `main`과 선택적 본문 삽화 `body1`·`body2`·`outro` 생성. 대표 이미지만 필수입니다. 발행 후보를 **체크박스로 다중 선택해 동시 2개씩** 일괄 생성 가능
 3. **검수**: `/edit/[id]`에서 본문·태그·카테고리·대표이미지 편집. "발행대기로" 버튼으로 전환 (메인에서 **일괄 전환**도 가능)
 4. **예약 발행**: 메인의 "예약 발행 실행" → 발행대기 글들을 매일 07:00~21:00 균등 분할 슬롯에 배정하고 **Playwright로 티스토리에 예약글 등록**. 계정에 캡차 플래그가 걸려 자동 발행이 막히면 **임시저장 모드**로 전환해 마지막 발행만 사람이 처리합니다([아래](#임시저장-모드-캡차-우회-대신-인계))
-5. **자동 완료 처리**: 예약 시각이 지난 글은 메인 조회 시 자동으로 `published` 전환
+5. **발행 검증**: 예약 시각 경과만으로 완료 처리하지 않습니다. Worker가 RSS와 공개 페이지의 발행 근거를 확인해 `published`로 전환합니다. 불확실한 제출은 운영자가 먼저 확인합니다.
+
+Google 검색 등록에는 티스토리 사이트맵(`/sitemap.xml`)과 Search Console의 URL 검사를 사용합니다. Google Indexing API는 일반 블로그를 지원하지 않아 자동 요청과 서비스 계정 키 로딩을 제거했습니다. 기존 `GOOGLE_INDEXING_KEY_FILE/JSON` 값은 사용하지 않으며 GSC OAuth 데이터 수집은 그대로 유지합니다. 사이트맵 제출이나 URL 검사 요청도 실제 색인을 보장하지 않습니다.
+
+### 콘텐츠 구성과 미리보기
+
+- 편집기의 **발행 구성 미리보기**는 본문·이미지·광고의 공통 배치 규칙을 사용합니다. 실제 광고를 호출하지 않고 광고 자리만 표시하며, 스킨과 광고 노출·크기까지 재현하지는 않습니다.
+- 대표 이미지는 첫 문단 뒤에 둡니다. 내용이 있는 본문 섹션이 3개 이상일 때만 첫·중간·마지막 섹션을 설명하는 선택적 삽화를 생성하고 해당 섹션 뒤에 배치합니다. 코드 예시 속 제목과 관련 글 목록은 섹션 개수에 포함하지 않습니다.
+- 삽화 프롬프트는 배정된 섹션의 내용을 사용하고, 글 전체에서 같은 색 체계를 유지합니다. 장식용 네온·3D 방패 대신 개념·비교·절차를 설명하며, 실제 화면이나 실측 결과를 만들어내지 않도록 지시합니다. 생성된 그림의 정확성은 직접 검수해야 합니다.
+- 관련 글은 같은 카테고리만으로 추천하지 않습니다. 확인된 발행 URL 중 주제가 실제로 겹치는 글을 최대 3개 연결하며, 새 초안에서는 본문 자동 수정 후 관련 글을 붙이고 AI 내용 검토를 진행합니다. 기존 글의 수동 링크는 자동 교체하지 않습니다.
+- 저장된 이미지와 이미 발행된 글은 새 프롬프트로 자동 재생성·수정되지 않습니다. 짧은 글에서 생략한 캐시 이미지는 본문이 길어지면 다시 사용할 수 있지만, 현재 내용과 맞는지는 검수해야 합니다.
 
 ## 요구사항
 
@@ -51,7 +61,8 @@
 
 ```bash
 npm run studio   # Next 개발 서버 + durable job worker
-npm run dev      # Next 개발 서버만 (http://localhost:3100)
+npm run dev      # studio와 동일: Next 개발 서버 + worker
+npm run dev:web  # 웹 전용, worker 없음 (http://localhost:3100)
 ```
 
 Studio 서버는 보안을 위해 `127.0.0.1`에만 바인딩됩니다. 현재 컴퓨터의
@@ -79,29 +90,24 @@ TISTORY_HEADFUL=1 TISTORY_SLOWMO=0 npm run studio   # 표시하되 지연 없음
 - 실제 예약 발행 전 메인의 `스케줄 미리보기`로 dry-run 체크를 확인합니다.
 - 예약 취소를 수행했다면 티스토리 관리자에서 실제 예약글을 직접 삭제했는지 확인합니다.
 
-## 현재 검증 상태
+## 검증 기록과 적용 범위
 
-- `npm test`: 통과
-- `npm run lint`: 통과
-- `npm run build`: 통과
-- 로컬 스모크 테스트: `/`, `/ops`, `/ops/jobs`, `/ops/failures` 200 OK
-- 운영 API 스모크 테스트: `/api/health`, `/api/ops/summary`, `/api/ops/jobs`, `/api/ops/publish-failures`, `/api/publish/plan` 정상 응답
-- 5단계 마이그레이션 후 검증된 DB 백업: `studio-2026-07-11T04-02-15-895Z.db`
-- Worker 종료·재시작, lease fencing, 초안 재개, 발행 uncertain 방지 테스트 통과
+문서 정렬 기준: 2026-09-20 KST, HEAD `81d7e3640131f9f21cfe1e6993debdede31e616e`와 미커밋 코드 변경. 이는 테스트·보안 감사 통과 기록이 아닙니다. 과거 통과 내역이나 백업 파일명으로 현재 상태를 판정하지 않습니다.
 
-## Audit 상태
+검증 시 `date -u`, `git rev-parse HEAD`, `git status --short`, 실행 명령·종료 코드·실패 내용을 함께 기록하세요. `npm run verify`는 타입 검사·lint·단위 테스트·빌드·배포 파일 목록 검사이며, 보안 감사는 별도 `npm audit` / `npm audit --omit=dev` 결과를 날짜와 함께 남깁니다. 이 문서는 현재 advisory 개수나 해소 여부를 단정하지 않습니다. `npm audit fix --force`는 변경 내용을 검토하지 않고 실행하지 마세요.
 
-- `npm audit fix`로 일반 advisory는 정리했습니다.
-- production에 남은 advisory는 Next 내부 `postcss` moderate 2건입니다. 전체 audit에는 `tsx`가 사용하는 Windows 개발 서버 관련 `esbuild` low 1건이 추가로 남습니다.
-- 현재 `next`, `@next/env`, `eslint-config-next`는 `16.2.10`으로 맞췄으며, 이 버전도 내부 `postcss@8.4.31`을 고정합니다.
-- `npm audit fix --force`는 Next를 `9.3.3`으로 다운그레이드하는 breaking 경로를 제안하므로 적용하지 않습니다.
-- Next 패치 릴리스에서 해당 advisory가 해소되면 `next`와 `eslint-config-next`를 같은 버전으로 함께 업데이트하세요.
+`.github/workflows/verify.yml`은 Node.js 22에서 `npm ci`, typecheck, lint, unit test, build와 배포 파일 목록 검사를 실행합니다. 단위 테스트는 `NODE_ENV=test`와 임시 데이터 경로를 사용하며 Chromium은 필요 없습니다. 운영 비밀키·로그인 세션을 넣지 않고, worker·실제 발행·배포는 실행하지 않습니다. CI 결과는 해당 실행의 SHA에만 해당합니다.
+
+로컬 검증의 실행 조건과 결과는 [운영 문서의 검증 기록](docs/operations.md#검증-기록)에 남깁니다. 로컬 검증 통과와 GitHub Actions 실행, 실제 운영 발행 성공은 구분합니다.
+
+**현재 롤아웃 주의**: 소스 수정은 기존 공개 글이나 실행 중 worker를 갱신하지 않습니다. Worker는 운영자가 작업 상태를 확인한 뒤 재시작해야 합니다. 기존 공개 글의 제목·본문·이미지·광고는 별도 검수와 명시적 수정 없이는 그대로입니다. 미확정 운영 기록을 일괄 완료 처리하지 않습니다. 기존 본문 광고 교정은 사용자 요청으로 보류 중이며, 별도 재개 요청 전에는 실행하지 않습니다. [`교정 기록과 재개 절차`](docs/ad-client-correction.md), [`운영 절차`](docs/operations.md), [`수동 체크리스트`](docs/manual-blog-setup.md)를 구분해 확인하세요.
 
 ## npm 스크립트
 
 | 스크립트 | 용도 |
 |---|---|
-| `npm run dev` | 개발 서버 (포트 3100) |
+| `npm run dev` | 개발 서버 + durable job worker (studio와 동일) |
+| `npm run dev:web` | 웹 전용 개발 서버 (포트 3100), worker 없음 |
 | `npm run worker` | durable job worker만 실행 |
 | `npm run studio` | 개발 서버와 worker를 함께 실행하고 종료 신호 전달 |
 | `npm run studio:stop` | 이 저장소의 스튜디오(고아 프로세스 포함)를 확실히 중지 |
@@ -110,13 +116,18 @@ TISTORY_HEADFUL=1 TISTORY_SLOWMO=0 npm run studio   # 표시하되 지연 없음
 | `npm run typecheck` | TypeScript 타입 검사 (`tsc --noEmit`) |
 | `npm run lint` | ESLint |
 | `npm run verify:fast` | 타입 검사 + ESLint + 단위 테스트 |
-| `npm run verify` | 빠른 검증 + 프로덕션 빌드 |
+| `npm run verify` | 빠른 검증 + 프로덕션 빌드 + 배포 파일 목록 검사 |
+| `npm run verify:traces` | 빌드 목록에 로컬 데이터·자격 파일·과거 산출물이 섞이지 않았는지 검사 |
 | `npm run verify:e2e` | 전체 검증 + 에디터 브라우저 스모크 테스트 |
 | `npm run test:e2e` | 임시 DB와 전용 로컬 Next 서버로 에디터 브라우저 스모크 테스트 |
 | `npm run seed` | 초기 토픽 시드 |
 | `npm run tistory:login` | 티스토리 로그인 세션 저장 (1회) |
 | `npm run tistory:inspect` | 티스토리 에디터 DOM 구조 덤프 (셀렉터 디버깅) |
+| `npm run tistory:diagnose-publish` | 최종 버튼 trial 검사 + 브라우저 쓰기 요청 차단, 실제 저장·발행 없음 |
+| `npm run harvest:monetize` | 원격 공개 HTML/GSC를 읽는 수익화 후보 점검; `--apply`는 의도적으로 차단 |
 | `npm run backfill:urls` | 발행글 `posts.tistory_url` 백필 (사이트맵 제목 매칭, 일회성) |
+
+단위 테스트는 `npm test`로 실행합니다. 시작 스크립트가 모듈을 불러오기 전에 전용 임시 `TISTORY_DATA_DIR`를 만들고 종료 시 자기 임시 경로만 정리합니다. 특정 파일은 `npm test -- tests/content-safety.test.ts`, 리포터는 `npm test -- --test-reporter=dot`처럼 지정합니다. 테스트 모드에서 운영 경로·비임시 경로·DB 심볼릭 링크는 거부하며, 테스트 파일 안에서 환경변수만 뒤늦게 설정하는 방식에 의존하지 않습니다.
 
 브라우저 스모크 테스트는 외부 API를 호출하지 않고 임시 `TISTORY_DATA_DIR`를 사용합니다. Chromium이 없으면 `npx playwright install chromium`을 한 번 실행한 뒤 `npm run test:e2e`를 실행하세요.
 
@@ -143,25 +154,25 @@ worker는 핫리로드가 없어 **코드를 고치면 재시작해야** 반영�
 
 - `npm run studio`는 포트가 이미 쓰이면 **어느 pid가 잡고 있는지·고아인지**와 `npm run studio:stop`을 안내하고 시작을 멈춥니다.
 - `npm run studio:stop`은 이 저장소 소속 프로세스만 골라(다른 프로젝트의 `next dev`·worker는 제외) 프로세스 그룹째 `SIGTERM` → 8초 후 `SIGKILL`로 정리합니다. 고아도 잡힙니다.
-- `POST /api/publish/run`은 배치를 큐에 넣기 전에 **실행 중인 worker 기동 시각과 `src/lib`·`scripts`의 최신 mtime을 비교**합니다. 코드가 더 새로우면 `409 worker_stale`, worker가 없으면 `409 worker_not_running`으로 거부합니다. `/ops`의 Worker 카드에도 "재시작 필요"로 표시됩니다.
+- `POST /api/publish/run`은 배치를 큐에 넣기 전에 **실행 중인 worker 기동 시각과 `src/lib`·`scripts/worker.ts`·`envConfig.ts`의 최신 mtime을 비교**합니다. 코드가 더 새로우면 `409 worker_stale`, worker가 없으면 `409 worker_not_running`으로 거부합니다. `/ops`의 Worker 카드에도 "재시작 필요"로 표시됩니다. 무관한 점검 스크립트는 비교하지 않으며, 환경변수·의존성 변경 후 재시작은 별도로 필요합니다.
 
 ## 핵심 모듈
 
 | 경로 | 역할 |
 |---|---|
 | `src/lib/anthropic.ts` | 본문/추천 LLM 프롬프트 (Bedrock Claude) |
-| `src/lib/thumbnails.ts` | 메인 이미지 생성 (gpt-image-2 우선, 실패 시 1.5 폴백) |
+| `src/lib/thumbnails.ts` | 대표·본문 이미지 생성 (기본 gpt-image-2.5-sunburst, 실패 시 1.5 폴백, env로 배포명 설정) |
 | `src/lib/markdown.ts` | 마크다운 → 티스토리용 HTML (체크리스트·다이어그램 스타일링) |
 | `src/lib/publish-schedule.ts` | 예약 시각 배정 (07~21시 균등 분할, 빈 슬롯 채우기) |
 | `src/lib/tistory-publish.ts` | **Playwright 티스토리 자동 발행/임시저장** (셀렉터는 `SELECTORS` 블록) |
 | `src/lib/publish-handoff.ts` | 임시저장 → 사람 발행 인계 결과 반영 (발행 완료/폐기) |
-| `src/lib/publish-cleanup.ts` | 발행 바 '초기화' — 끝난 배치의 취소·확인 필요 표시 숨김 (`cleared_at`) |
+| `src/lib/publish-cleanup.ts` | 발행 바 초기화: 끝난 배치의 취소·판정된 잔여 표시만 숨김, 미해결 uncertain 보존 |
 | `src/lib/tistory-session.ts` | 세션 경로 + **브라우저 없는 유효성 판정** (유효/만료/판정불가 구분) |
 | `src/lib/worker-freshness.ts` | 실행 중 worker가 현재 코드인지 검사 (옛 worker 발행 차단) |
 | `scripts/studio-stop.mjs` | 이 저장소 스튜디오만 골라 확실히 중지 (고아 포함) |
 | `src/app/api/publish/run` | 예약 발행 batch 작업 등록 (진행률은 Worker가 DB에 저장) |
 | `src/app/api/publish/handoffs` | 사람의 발행을 기다리는 임시저장 대기열 조회/완료 처리 |
-| `src/app/api/publish/cleanup` | 발행 바 화면 정리 (취소·확인 필요 표시 숨김, 남은 개수 반환) |
+| `src/app/api/publish/cleanup` | 발행 바 화면 정리 (미해결 확인 필요는 보존, 남은 개수 반환) |
 
 ## 티스토리 자동 발행 주의사항
 
@@ -204,11 +215,11 @@ npm run tistory:captcha    # 플래그 상태 확인 (브라우저 없이 1초)
 
 ### 발행 바 초기화
 
-끝난 배치가 남긴 `취소됨`·`확인 필요` 표시는 발행 바의 **초기화** 버튼으로 치웁니다(`POST /api/publish/cleanup`, `src/lib/publish-cleanup.ts`).
+끝난 배치의 취소 표시와 명시적으로 판정된 잔여 표시만 발행 바의 **초기화** 버튼으로 치웁니다(`POST /api/publish/cleanup`, `src/lib/publish-cleanup.ts`).
 
 - 항목을 삭제하지 않고 `publish_job_items.cleared_at`만 찍어 조회에서 빼므로 이력·감사는 그대로 남습니다.
-- 미해결 `확인 필요` **1건**은 `getActivePublishBatch()`의 fallback 때문에 나흘 지난 배치를 활성 배치로 되살려 취소 항목 수십 개를 화면에 붙잡아 둡니다. 이게 화면이 더러워지는 주 경로입니다(2026-08-01: 항목 1건이 배치 4633과 취소 38건을 끌고 있었음).
-- **활성 발행 의도(`posts` 행이 `cancelled_at IS NULL AND published_at IS NULL`)가 걸린 `확인 필요`는 자동으로 닫지 않습니다.** 티스토리에 실제로 예약이 걸린 글을 닫으면 다음 배치가 같은 글을 다시 올려 중복 발행이 됩니다. 이런 항목은 개수로 알려주고 사람이 `예약 확인`/`미등록 확인`으로 판정합니다.
+- **미해결 `확인 필요`는 `posts` 행 유무와 관계없이 숨기거나 미등록 처리하지 않습니다.** 임시저장도 외부 쓰기입니다. 이전에 숨겨졌던 미해결 항목은 다시 표시될 수 있습니다.
+- 티스토리 임시저장함과 글 목록을 확인한 뒤 `예약 확인`·`임시저장 확인`·`미등록 확인`으로 판정합니다. 상세 입력 조건은 [`운영 절차`](docs/operations.md#불확실한-발행과-리라이트)를 따릅니다.
 - 진행 중 배치의 취소 항목은 진행 화면에 필요하므로 건드리지 않습니다.
 
 ## Ops 운영
@@ -217,6 +228,9 @@ npm run tistory:captcha    # 플래그 상태 확인 (브라우저 없이 1초)
 - `/ops/jobs`: 작업 이력 상세 페이지입니다. 상태/작업 유형 필터, 실패 작업 재시도, 대기/실행 중 작업 취소, payload/result/error 확인을 제공합니다.
 - `/ops/failures`: 발행 실패 이력 상세 페이지입니다. 세션, 셀렉터, 이미지, 예약, 에디터, 네트워크 유형별 다음 조치와 진단 파일 링크를 확인합니다.
 - 예약 발행 실행 전 dry-run은 품질 점수, 대표 이미지, HTML 변환, 태그, 티스토리 카테고리 체크를 함께 보여줍니다.
+- 품질 점수·근거 감사·편집 평가는 검수 참고 정보입니다. 최종 발행 필수조건은 비어 있지 않은 제목·본문, 검증된 대표 이미지 `main`, 티스토리 카테고리와 본문 HTML의 script 금지입니다. 세션·worker·외부 쓰기 안전장치는 별도로 적용됩니다.
+- Markdown `##`가 렌더링된 `h3` 경계에도 본문 삽화가 배치됩니다. 대표 이미지 업로드/최종 마크업 확인 실패는 발행을 중단하며, 선택적 삽화 실패를 대표 이미지 성공으로 대신하지 않습니다. 기존 공개 글은 자동 수정하지 않습니다.
+- `/ops`의 `본문 광고 설정`에서 **본인 AdSense 계정으로 확인한 게시자 ID와 그 계정의 슬롯을 한 쌍으로** 저장합니다. 형식 검사나 `adsenseEnabled`는 소유권·광고 게재 확인이 아닙니다. 두 값을 모두 비워 저장하면 삽입이 꺼지며 환경변수 폴백이 되살아나지 않습니다. 기존 글과 티스토리 자체 광고 인벤토리는 변경하지 않습니다.
 - 신규 초안의 근거·경험·고위험 주장 정책과 레거시 호환 방식은 [`docs/content-safety.md`](docs/content-safety.md)를 참고합니다.
 - 초안 생성/예약 발행 실행 전 Bedrock, Azure OpenAI, GSC, Tistory 헬스 체크에 주의 상태가 있으면 확인 경고가 표시됩니다.
 
@@ -226,7 +240,7 @@ npm run tistory:captcha    # 플래그 상태 확인 (브라우저 없이 1초)
 - worker는 시작 시 백업 누락 여부를 확인하고 매일 로컬 시각 03:00 전후에 `auto-*` 백업을 생성합니다. 새 백업의 임시 복사본이 SQLite 무결성/외래키 검사를 통과한 뒤에만 보존 정리를 실행합니다.
 - 자동 보존은 `auto-*`에만 적용합니다. 최근 14개 일별 대표본과 그보다 오래된 최대 8개 주별 대표본을 남기며, 수동 `studio-*`와 복구 전 `pre-restore-*`는 자동 삭제하지 않습니다.
 - `/ops`의 백업 검증은 OS 임시 디렉토리의 복사본만 열고 현재 DB나 원본 백업을 변경하지 않습니다.
-- DB 복구는 현재 DB를 과거 시점으로 되돌립니다. 실행 중인 worker 또는 대기/실행 중 durable job이 있으면 차단되며, 복구 직전 안전 백업을 자동 생성합니다.
+- DB 복구는 현재 DB를 과거 시점으로 되돌립니다. 실행 중인 worker 또는 대기/실행 중 durable job이 있으면 차단되며, 복구 직전 안전 백업을 자동 생성합니다. 복구본의 미완료 외부 쓰기 작업은 격리되어 발행/리라이트 결과가 `uncertain`으로 남습니다. 원격 상태를 직접 대조하고 명시적으로 복구하기 전에는 재시도하지 마세요.
 - 백업 범위는 SQLite DB뿐입니다. `thumbnails`, `failures`, `tistory-session.json`, 환경 변수와 외부 인증 키는 포함하지 않습니다.
 - 백업 삭제는 되돌릴 수 없습니다. 삭제 전 파일명과 생성일을 확인하세요.
 - 로그 정리는 성공/취소 작업 이력 30일 초과분과 사용량 로그 180일 초과분만 삭제하며, 실패 기록은 보존합니다.
@@ -240,7 +254,7 @@ npm run tistory:captcha    # 플래그 상태 확인 (브라우저 없이 1초)
 
 ## 예약 취소 주의
 
-- 앱에서 예약 취소를 누르면 내부 상태만 `scheduled`에서 `ready`로 되돌아갑니다.
+- 앱의 예약 취소는 내부 상태를 `scheduled`에서 `ready`로 되돌리는 작업입니다. API는 원격 삭제 확인(`remoteDeletionConfirmed: true`)과 확인 메모를 요구합니다.
 - 티스토리 관리자에 이미 등록된 실제 예약글은 자동 삭제되지 않습니다.
-- 중복 발행을 막으려면 예약 취소 직후 티스토리 관리자에서 해당 예약글을 직접 삭제하세요.
+- 중복 발행을 막으려면 먼저 티스토리 관리자에서 해당 예약글을 직접 삭제하고 확인한 뒤 앱에서 예약 취소를 처리하세요. 결과가 불확실하면 취소로 우회하지 말고 확인 필요 항목을 판정합니다.
 - 취소된 글은 메인 화면의 `발행대기` 목록에서 다시 확인하고 재검수/재발행할 수 있습니다.

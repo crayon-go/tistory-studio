@@ -62,6 +62,32 @@ describe("publish-schedule", () => {
     assert.deepEqual(assignments.map((assignment) => assignment.category), ["A", "B", "A"]);
   });
 
+  it("counts posts rather than occupied slots toward the daily limit", () => {
+    Math.random = () => 0;
+    const assignments = computeSchedule(
+      [item, { ...item, draftId: 2, topicId: 11 }], 3,
+      [new Date(2026, 0, 2, 7, 10), new Date(2026, 0, 2, 7, 20)],
+      new Date(2026, 0, 1, 12)
+    );
+    assert.deepEqual(assignments.map((entry) => entry.dayOffset), [0, 1]);
+  });
+
+  it("skips full days even when all existing posts occupy one slot", () => {
+    const [assignment] = computeSchedule([item], 2,
+      [new Date(2026, 0, 2, 6), new Date(2026, 0, 2, 6)], new Date(2026, 0, 1, 12));
+    assert.equal(assignment.dayOffset, 1);
+  });
+
+  it("keeps fractional slot boundaries in their own slots", () => {
+    Math.random = () => 0;
+    const items = Array.from({ length: 11 }, (_, i) => ({ ...item, draftId: i + 1, topicId: i + 1 }));
+    const assignments = computeSchedule(items, 11, [], new Date(2026, 0, 1));
+    for (const assignment of assignments) {
+      const minute = assignment.scheduledAt.getHours() * 60 + assignment.scheduledAt.getMinutes();
+      assert.equal(Math.floor((minute - 420) / (840 / 11)), assignment.slot);
+    }
+  });
+
   it("skips weekends when requested", () => {
     Math.random = () => 0;
 

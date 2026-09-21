@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { mdToHtml, stripLeadingSummary } from "../src/lib/markdown";
+import { relatedPostsMarkdown } from "../src/lib/internal-links";
+import { buildPublishHtml } from "../src/lib/publish-plan";
 
 describe("markdown", () => {
-  it("removes only the leading summary blockquote", () => {
+  it("preserves leading answers and quotes", () => {
     const md = [
       "> 첫 요약입니다.",
       "> 이어지는 요약입니다.",
@@ -13,7 +15,15 @@ describe("markdown", () => {
       "> 본문 인용은 유지됩니다.",
     ].join("\n");
 
-    assert.equal(stripLeadingSummary(md), "본문 첫 문단입니다.\n\n> 본문 인용은 유지됩니다.");
+    assert.equal(stripLeadingSummary(md), md);
+  });
+
+  it("keeps ordered numbering across blank lines and honors explicit starting numbers", () => {
+    const html = mdToHtml("1. 첫 단계\n\n2. 둘째 단계\n\n\n3. 셋째 단계\n\n문단\n\n7. 이어서\n\n8. 마지막");
+    assert.equal((html.match(/<ol(?:>| )/g) ?? []).length, 2);
+    assert.match(html, /<ol>\n<li>첫 단계<\/li>\n<li>둘째 단계<\/li>\n<li>셋째 단계<\/li>\n<\/ol>/);
+    assert.match(html, /<ol start="7">\n<li>이어서<\/li>\n<li>마지막<\/li>/);
+    assert.match(html, /<\/ol>\n<p>문단<\/p>/);
   });
 
   it("renders fenced checklists as styled checklist items", () => {
@@ -147,6 +157,22 @@ describe("markdown", () => {
     assert.match(html, /href="https:\/\/example\.com\/path\?q=1"/);
     assert.match(html, /href="#section"/);
     assert.match(html, /href="\.\.\/guide"/);
+  });
+
+  it("renders real related-post titles with brackets and literal Markdown punctuation", () => {
+    const title = "Claude [API] **비교** `코드` <예시> \\설정";
+    const markdown = relatedPostsMarkdown([{ title, url: "https://example.com/entry/guide(test)", reason: "주제 일치" }]);
+    const html = buildPublishHtml(markdown, null);
+    assert.match(html, /<a href="https:\/\/example.com\/entry\/guide%28test%29">Claude \[API\] \*\*비교\*\* `코드` &lt;예시&gt; \\설정<\/a>/);
+    assert.doesNotMatch(html, /<strong>|<code|MARKDOWNINLINE/);
+  });
+
+  it("does not turn examples inside inline code into links or emphasis", () => {
+    const html = mdToHtml("`[예시](https://example.com) **문자** \\*` [**강조**](https://example.com/a_b_c)");
+    assert.match(html, />\[예시\]\(https:\/\/example.com\) \*\*문자\*\* \\\*<\/code>/);
+    assert.match(html, /<a href="https:\/\/example.com\/a_b_c"><strong>강조<\/strong><\/a>/);
+    assert.equal((html.match(/<a /g) ?? []).length, 1);
+    assert.doesNotMatch(mdToHtml('[예시](https://example.com/`" onmouseover="bad`)'), /<a |onmouseover="/);
   });
 
   it("renders active or ambiguous link schemes as plain text", () => {

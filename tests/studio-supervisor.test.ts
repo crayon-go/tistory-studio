@@ -35,16 +35,15 @@ describe("studio supervisor", () => {
   });
 
   it("uses SIGKILL after the graceful timeout", async () => {
-    const ignoresTerm = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)";
+    const ignoresTerm = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.send('ready')";
     const supervisor = startSupervisor({
       specs: [{ name: "stubborn", command: process.execPath, args: ["-e", ignoresTerm] }],
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
       timeoutMs: 50,
       installSignalHandlers: false,
     });
     const child = supervisor.children[0].process;
-    if (!child.pid) await once(child, "spawn");
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await once(child, "message", { signal: AbortSignal.timeout(10_000) });
 
     const started = Date.now();
     const result = await supervisor.shutdown("SIGTERM");
@@ -54,16 +53,15 @@ describe("studio supervisor", () => {
   });
 
   it("supports immediate escalation during graceful shutdown", async () => {
-    const ignoresTerm = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)";
+    const ignoresTerm = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.send('ready')";
     const supervisor = startSupervisor({
       specs: [{ name: "stubborn", command: process.execPath, args: ["-e", ignoresTerm] }],
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
       timeoutMs: 10_000,
       installSignalHandlers: false,
     });
     const child = supervisor.children[0].process;
-    if (!child.pid) await once(child, "spawn");
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await once(child, "message", { signal: AbortSignal.timeout(10_000) });
 
     const graceful = supervisor.shutdown("SIGTERM");
     const started = Date.now();

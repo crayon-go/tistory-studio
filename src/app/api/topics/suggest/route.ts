@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { CATEGORY_OPTIONS } from "@/lib/categories";
 import { apiError, firstUnknownField, isIntegerInRange, readJsonObject } from "@/lib/api-validation";
 import { enqueueTopicSuggest, listTopicSuggestJobs } from "@/lib/topic-suggest-jobs";
+import { harvestModeBlock } from "@/lib/harvest";
 
 export async function GET(req: Request) {
   const params = new URL(req.url).searchParams;
@@ -20,6 +21,9 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
+  const blocked = harvestModeBlock("주제 추천");
+  if (blocked) return blocked;
+
   const parsed = await readJsonObject(req);
   if (!parsed.ok) return parsed.response;
   const body = parsed.value;

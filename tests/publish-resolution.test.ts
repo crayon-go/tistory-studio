@@ -6,6 +6,8 @@ import { after, before, beforeEach, describe, it } from "node:test";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-publish-resolution-"));
 process.env.TISTORY_DATA_DIR = tmpDir;
+process.env.TISTORY_BACKUP_DIR = path.join(tmpDir, "backups");
+const absentNote = "임시저장함과 글 목록 모두 확인: 해당 글 없음. 제목과 본문으로 대조했습니다.";
 
 let dbMod: typeof import("../src/lib/db");
 let resolution: typeof import("../src/lib/publish-resolution");
@@ -31,6 +33,16 @@ after(() => {
 });
 
 describe("uncertain publish resolution", () => {
+  it("rejects schedule-only resolution of an unhanded uncertain draft", () => {
+    const fixture = insertUncertain();
+    dbMod.db().prepare("UPDATE publish_job_items SET mode = 'draft', post_id = NULL WHERE id = ?").run(fixture.itemId);
+    dbMod.db().prepare("DELETE FROM posts WHERE id = ?").run(fixture.postId);
+    dbMod.db().prepare("UPDATE topics SET status = 'ready' WHERE id = ?").run(fixture.topicId);
+    assert.throws(() => resolution.resolvePublishItem(fixture.itemId, { outcome: "confirmed_scheduled", note: "Checked schedule list only" }), /임시저장 확인/);
+    assert.throws(() => resolution.resolvePublishItem(fixture.itemId, { outcome: "confirmed_absent", note: "Checked schedule list only" }), /임시저장함과 글 목록/);
+    assert.equal(itemRow(fixture.itemId).status, "uncertain");
+    assert.equal(topicStatus(fixture.topicId), "ready");
+  });
   it("confirms a schedule while retaining the active post fence and audit history", () => {
     const fixture = insertUncertain();
     const result = resolution.resolvePublishItem(fixture.itemId, {
@@ -60,7 +72,7 @@ describe("uncertain publish resolution", () => {
     const fixture = insertUncertain();
     resolution.resolvePublishItem(fixture.itemId, {
       outcome: "confirmed_absent",
-      note: "예약 및 임시저장 목록에서 미등록 확인",
+      note: absentNote,
     });
     assert.equal(itemRow(fixture.itemId).status, "cancelled");
     assert.equal(itemRow(fixture.itemId).resolution_outcome, "confirmed_absent");
@@ -132,7 +144,7 @@ describe("uncertain publish resolution", () => {
     assert.equal(batchMod.getActivePublishBatch()?.id, newer.jobId);
     resolution.resolvePublishItem(newer.itemId, { outcome: "confirmed_scheduled", note: "확인" });
     assert.equal(batchMod.getActivePublishBatch()?.id, older.jobId);
-    resolution.resolvePublishItem(older.itemId, { outcome: "confirmed_absent", note: "확인" });
+    resolution.resolvePublishItem(older.itemId, { outcome: "confirmed_absent", note: absentNote });
     assert.equal(batchMod.getActivePublishBatch(), null);
   });
 
@@ -179,7 +191,154 @@ describe("uncertain publish resolution", () => {
     assert.equal(coerced.status, 400);
     assert.equal((await coerced.json() as { error: string }).error, "invalid_note");
   });
+
+  for (const mode of ["draft", "publish"] as const) {
+    it(`restores ${mode} without a post, resolves explicit absence, and releases it for planning`, async () => {
+      const backups = await import("../src/lib/backups");
+      const fixture = insertNoPost(mode);
+      dbMod.db().prepare("UPDATE drafts SET tistory_draft_sequence = 77 WHERE id = ?").run(fixture.draftId);
+      dbMod.db().prepare("UPDATE publish_job_items SET status = 'pending' WHERE id = ?").run(fixture.itemId);
+      dbMod.db().prepare("UPDATE jobs SET status = 'pending' WHERE id = ?").run(fixture.jobId);
+      const backup = await backups.createDbBackup("manual");
+      await backups.restoreDbBackup(backup.name);
+      assert.equal(itemRow(fixture.itemId).status, "uncertain");
+      assert.equal((await batchMod.buildPublishPlan()).readyCount, 0);
+      const response = await put(fixture.itemId, { outcome: "confirmed_absent", note: absentNote });
+      assert.equal(response.status, 200);
+      assert.equal(itemRow(fixture.itemId).status, "cancelled");
+      assert.equal(topicStatus(fixture.topicId), "ready");
+      assert.equal((dbMod.db().prepare("SELECT tistory_draft_sequence FROM drafts WHERE id = ?").get(fixture.draftId) as { tistory_draft_sequence: number | null }).tistory_draft_sequence, null);
+      assert.equal((await batchMod.buildPublishPlan()).readyCount, 1);
+      assert.equal((await put(fixture.itemId, { outcome: "confirmed_absent", note: absentNote })).status, 200);
+      assert.equal((await put(fixture.itemId, { outcome: "confirmed_scheduled", note: "different" })).status, 409);
+      assert.equal((dbMod.db().prepare("SELECT COUNT(*) AS count FROM posts").get() as { count: number }).count, 0);
+    });
+  }
+
+  it("confirms an uncertain remote draft and follows the normal handoff pipeline", async () => {
+    const handoff = await import("../src/lib/publish-handoff");
+    const fixture = insertNoPost("draft");
+    const input = { outcome: "confirmed_draft", note: "임시저장함에서 제목과 본문 확인", draftSequence: 77 };
+    const response = await put(fixture.itemId, input);
+    assert.equal(response.status, 200);
+    const result = await response.json() as { outcome: string; batch: { resolvedDraft: number; resolvedScheduled: number } };
+    assert.equal(result.outcome, "confirmed_draft");
+    assert.equal(result.batch.resolvedDraft, 1);
+    assert.equal(result.batch.resolvedScheduled, 0);
+    assert.equal(itemRow(fixture.itemId).resolution_outcome, "confirmed_scheduled", "existing CHECK remains unchanged");
+    assert.equal(itemRow(fixture.itemId).status, "scheduled");
+    assert.equal(topicStatus(fixture.topicId), "ready");
+    assert.equal((dbMod.db().prepare("SELECT COUNT(*) AS count FROM posts").get() as { count: number }).count, 0);
+    assert.equal(batchMod.listPublishHandoffs()[0].draftSequence, 77);
+    assert.equal((await batchMod.buildPublishPlan()).readyCount, 0);
+    assert.equal((await put(fixture.itemId, input)).status, 200);
+    assert.equal((await put(fixture.itemId, { outcome: "confirmed_scheduled", note: "different" })).status, 409);
+    const handed = handoff.completePublishHandoff(fixture.itemId, { outcome: "published", scheduledAt: "2026-10-01T09:00:00+09:00" });
+    assert.ok(handed.postId);
+    assert.equal(topicStatus(fixture.topicId), "scheduled");
+    assert.equal(batchMod.listPublishHandoffs().length, 0);
+    const repeated = await put(fixture.itemId, input);
+    assert.equal(repeated.status, 200);
+    assert.equal((await repeated.json() as { alreadyResolved: boolean }).alreadyResolved, true);
+    assert.equal(batchMod.getPublishBatch(fixture.jobId)?.items[0].resolutionOutcome, "confirmed_draft");
+  });
+
+  it("requires actual URL and timestamp before atomically restoring a missing publish intent", async () => {
+    const fixture = insertNoPost("publish");
+    const input = { outcome: "confirmed_scheduled", note: "관리자 글 목록에서 실제 예약 확인", url: "https://example.tistory.com/432", scheduledAt: "2026-10-01T09:00:00+09:00" };
+    for (const invalid of [
+      { ...input, url: null }, { ...input, scheduledAt: null }, { ...input, scheduledAt: "not a date" },
+      { ...input, scheduledAt: "2026-10-01T09:00:00" }, { ...input, url: "https://example.tistory.com/manage/posts/" },
+    ]) {
+      assert.equal((await put(fixture.itemId, invalid)).status, 400);
+    }
+    dbMod.db().exec(`CREATE TRIGGER fail_resolution BEFORE UPDATE OF resolution_outcome ON publish_job_items
+      BEGIN SELECT RAISE(ABORT, 'test atomic rollback'); END`);
+    assert.equal((await put(fixture.itemId, input)).status, 500);
+    assert.equal((dbMod.db().prepare("SELECT COUNT(*) AS count FROM posts").get() as { count: number }).count, 0);
+    assert.equal(topicStatus(fixture.topicId), "ready");
+    assert.equal(itemRow(fixture.itemId).status, "uncertain");
+    dbMod.db().exec("DROP TRIGGER fail_resolution");
+    assert.equal((await put(fixture.itemId, input)).status, 200);
+    const item = batchMod.getPublishBatch(fixture.jobId)!.items[0];
+    assert.ok(item.postId);
+    assert.equal(item.url, input.url);
+    assert.equal(item.scheduledAt, new Date(input.scheduledAt).toISOString());
+    assert.equal(topicStatus(fixture.topicId), "scheduled");
+    assert.equal((await put(fixture.itemId, input)).status, 200);
+    assert.equal((dbMod.db().prepare("SELECT COUNT(*) AS count FROM posts").get() as { count: number }).count, 1);
+  });
+
+  it("rejects unsafe no-post resolution states without partial changes", async () => {
+    const fixture = insertNoPost("draft");
+    const input = { outcome: "confirmed_absent", note: absentNote };
+    dbMod.db().prepare("UPDATE jobs SET status = 'running' WHERE id = ?").run(fixture.jobId);
+    assert.equal((await put(fixture.itemId, input)).status, 409);
+    dbMod.db().prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(fixture.jobId);
+    dbMod.db().prepare("UPDATE topics SET status = 'scheduled' WHERE id = ?").run(fixture.topicId);
+    assert.equal((await put(fixture.itemId, input)).status, 409);
+    dbMod.db().prepare("UPDATE topics SET status = 'ready' WHERE id = ?").run(fixture.topicId);
+    dbMod.db().prepare("INSERT INTO posts (draft_id, published_at) VALUES (?, NULL)").run(fixture.draftId);
+    assert.equal((await put(fixture.itemId, input)).status, 409);
+    assert.equal((await put(fixture.itemId, { outcome: "confirmed_draft", note: "saved", draftSequence: 3 })).status, 409);
+    assert.equal(itemRow(fixture.itemId).status, "uncertain");
+  });
+
+  it("validates explicit draft confirmation fields and does not accept a publish item as a saved draft", async () => {
+    const fixture = insertNoPost("draft");
+    for (const draftSequence of [undefined, null, "77", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal((await put(fixture.itemId, { outcome: "confirmed_draft", note: "saved", draftSequence })).status, 400);
+    }
+    assert.equal((await put(fixture.itemId, { outcome: "confirmed_absent", note: "예약 없음" })).status, 400);
+    const publish = insertNoPost("publish");
+    assert.equal((await put(publish.itemId, { outcome: "confirmed_draft", note: "saved", draftSequence: 77 })).status, 400);
+    assert.equal((await put(publish.itemId, { outcome: "confirmed_scheduled", note: "found", scheduledAt: 123 })).status, 400);
+  });
+
+  it("does not undo later work when an old absence resolution is resent", () => {
+    const fixture = insertNoPost("publish");
+    const input = { outcome: "confirmed_absent" as const, note: absentNote };
+    resolution.resolvePublishItem(fixture.itemId, input);
+    dbMod.db().prepare("INSERT INTO posts (draft_id, published_at) VALUES (?, NULL)").run(fixture.draftId);
+    dbMod.db().prepare("UPDATE topics SET status = 'scheduled' WHERE id = ?").run(fixture.topicId);
+    assert.equal(resolution.resolvePublishItem(fixture.itemId, input).alreadyResolved, true);
+    assert.equal(topicStatus(fixture.topicId), "scheduled");
+    assert.equal((dbMod.db().prepare("SELECT COUNT(*) AS count FROM posts WHERE cancelled_at IS NULL").get() as { count: number }).count, 1);
+  });
+
+  it("rejects remote identifiers already attached to another local draft or post", async () => {
+    const draft = insertNoPost("draft");
+    const other = insertNoPost("publish");
+    dbMod.db().prepare("UPDATE drafts SET tistory_draft_sequence = 77 WHERE id = ?").run(other.draftId);
+    assert.equal((await put(draft.itemId, { outcome: "confirmed_draft", note: "saved", draftSequence: 77 })).status, 409);
+    dbMod.db().prepare("INSERT INTO posts (draft_id, tistory_url, published_at) VALUES (?, 'https://example.tistory.com/432', NULL)").run(draft.draftId);
+    assert.equal((await put(other.itemId, {
+      outcome: "confirmed_scheduled", note: "found", url: "https://example.tistory.com/432", scheduledAt: "2026-10-01T09:00:00+09:00",
+    })).status, 409);
+    assert.equal(itemRow(draft.itemId).status, "uncertain");
+    assert.equal(itemRow(other.itemId).status, "uncertain");
+  });
+
+  it("does not recreate a saved draft after a later discard handoff", async () => {
+    const handoff = await import("../src/lib/publish-handoff");
+    const fixture = insertNoPost("draft");
+    const input = { outcome: "confirmed_draft" as const, note: "임시저장함 확인", draftSequence: 77 };
+    resolution.resolvePublishItem(fixture.itemId, input);
+    handoff.completePublishHandoff(fixture.itemId, { outcome: "discarded" });
+    assert.equal(resolution.resolvePublishItem(fixture.itemId, input).alreadyResolved, true);
+    assert.equal(batchMod.listPublishHandoffs().length, 0);
+    assert.equal((dbMod.db().prepare("SELECT tistory_draft_sequence FROM drafts WHERE id = ?").get(fixture.draftId) as { tistory_draft_sequence: number | null }).tistory_draft_sequence, null);
+    assert.equal((await batchMod.buildPublishPlan()).readyCount, 1);
+  });
 });
+
+function insertNoPost(mode: "draft" | "publish") {
+  const fixture = insertUncertain();
+  dbMod.db().prepare("UPDATE publish_job_items SET mode = ?, post_id = NULL WHERE id = ?").run(mode, fixture.itemId);
+  dbMod.db().prepare("DELETE FROM posts WHERE id = ?").run(fixture.postId);
+  dbMod.db().prepare("UPDATE topics SET status = 'ready' WHERE id = ?").run(fixture.topicId);
+  return fixture;
+}
 
 function insertUncertain(options: { jobStatus?: string } = {}) {
   const conn = dbMod.db();

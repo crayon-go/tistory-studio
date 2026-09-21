@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { ArrowLeft, LinkIcon, Save, Send, Sparkles } from "lucide-react";
 import {
   ThumbnailSection,
@@ -22,8 +22,8 @@ import {
 } from "@/lib/thumbnails-types";
 import { parseSSE } from "@/lib/sse";
 import { type LinkCandidate } from "@/lib/content-analysis";
-import { contentQualityChecks, type ContentQualityCheck } from "@/lib/content-quality";
-import { buildPublishHtml } from "@/lib/publish-plan";
+import { buildPublishPreviewHtml, publishHardBlocks, publishPlanChecks, type PublishPlanCheck } from "@/lib/publish-plan";
+import { fetchJson, poll } from "@/lib/client-api";
 
 interface DraftFull {
   id: number;
@@ -84,6 +84,7 @@ interface EditorialJobView {
 
 interface EditorialDetail {
   current: EditorialReviewView | null;
+  reviews?: EditorialReviewView[];
   repair: { outcome: string; reasons: string[] } | null;
   job: EditorialJobView | null;
 }
@@ -98,6 +99,7 @@ interface DraftVersionRow {
 }
 
 export function EditorClient({ id }: { id: string }) {
+  const router = useRouter();
   const [draft, setDraft] = useState<DraftFull | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
@@ -107,14 +109,20 @@ export function EditorClient({ id }: { id: string }) {
   const [saveCycle, setSaveCycle] = useState(0);
   const [publishing, setPublishing] = useState(false);
   const [slots, setSlots] = useState<SlotState[] | null>(null);
+  const [adPreviewState, setAdPreviewState] = useState<"loading" | "enabled" | "disabled" | "unknown" | "error">("loading");
   const [thumbLoading, setThumbLoading] = useState(false);
   const [thumbError, setThumbError] = useState<string | null>(null);
   const [zoomTarget, setZoomTarget] = useState<ThumbnailCandidate | null>(null);
   const [links, setLinks] = useState<LinkCandidate[]>([]);
   const [versions, setVersions] = useState<DraftVersionRow[]>([]);
   const [assistLoading, setAssistLoading] = useState<string | null>(null);
+  const [assistResult, setAssistResult] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const lifecycleRef = useRef<AbortController | null>(null);
   const [repairJob, setRepairJob] = useState<RepairJobView | null>(null);
   const [editorial, setEditorial] = useState<EditorialDetail | null>(null);
+  const [editorialLoadError, setEditorialLoadError] = useState<string | null>(null);
   const [editorialSnapshot, setEditorialSnapshot] = useState<string | null>(null);
   const [refreshTaskId, setRefreshTaskId] = useState<number | null>(null);
   const [refreshTaskMessage, setRefreshTaskMessage] = useState<string | null>(null);
@@ -131,27 +139,35 @@ export function EditorClient({ id }: { id: string }) {
   draftRef.current = draft;
   saveStatusRef.current = saveStatus;
   const previewBody = useDeferredValue(draft?.body_md ?? "");
-  // 발행과 동일한 빌더(buildPublishHtml)로 미리보기 — "보고 승인한 것 = 발행되는 것" 보장.
-  // 선두 요약 제거 + meta_description 첫 문단 삽입까지 발행 결과 그대로.
+  // Shared placement, not a reproduction of the remote skin or live ad rendering.
   const previewHtml = useMemo(
-    () => buildPublishHtml(previewBody, draft?.meta_description ?? null),
-    [previewBody, draft?.meta_description]
+    () => buildPublishPreviewHtml(previewBody, draft?.meta_description ?? null, {
+      slots: slots ?? [],
+      selectedThumbnailKey: draft?.selected_thumbnail_key ?? null,
+      adsenseEnabled: adPreviewState === "enabled",
+    }),
+    [previewBody, draft?.meta_description, draft?.selected_thumbnail_key, slots, adPreviewState]
   );
   const qualityChecks = useMemo(
-    () => draft ? contentQualityChecks(draft) : [],
+    () => draft ? publishPlanChecks(draft) : [],
     [draft]
   );
-  const qualityBlocks = qualityChecks.filter((check) => check.level === "block").length;
-  const qualityWarnings = qualityChecks.filter((check) => check.level === "warn").length;
-  const policyPassed = !draft?.content_policy_version || draft.quality_state === "PASSED" || draft.quality_state === "PASSED_WITH_WARNINGS";
-  const editorialPassed = !draft?.editorial_policy_version || (
-    editorial?.current?.verdict === "PASS" && editorialSnapshot === editorialContent(draft)
-  );
-  const canMoveToReady = Boolean(draft?.selected_thumbnail_key) && qualityBlocks === 0 && policyPassed && editorialPassed;
+  const hardBlocks = publishHardBlocks(qualityChecks);
+  const qualityBlocks = hardBlocks.length;
+  const qualityWarnings = qualityChecks.filter((check) => check.level !== "ok" && !hardBlocks.includes(check)).length;
+  const allowedStatus = draft?.topic_status === "review" || draft?.topic_status === "ready";
+  const canMoveToReady = allowedStatus && qualityBlocks === 0;
+  const publishExplanation = !allowedStatus
+    ? "검수 또는 발행대기 상태에서만 전환할 수 있습니다."
+    : hardBlocks.length
+      ? hardBlocks.map((check) => `${check.label}: ${check.detail}`).join(" · ")
+      : `필수 조건 충족 · 권고 ${qualityWarnings}개 확인 · 최종 검증은 서버에서 진행합니다.`;
 
-  useEffect(() => {
-    if (draft && editorial?.current && editorialSnapshot === null) setEditorialSnapshot(editorialContent(draft));
-  }, [draft, editorial, editorialSnapshot]);
+  const editorialCurrent = editorialSnapshot === editorialContent(draft)
+    && Boolean(editorial?.current)
+    && (editorial?.current?.draftRevision ?? Infinity) <= (draft?.revision ?? -1)
+    && (!editorial?.reviews?.length || editorial.reviews[0].id === editorial.current?.id);
+  const editorialStatus = describeEditorialStatus(editorial, editorialCurrent, editorialLoadError);
 
   useEffect(() => {
     const taskId = Number(new URLSearchParams(window.location.search).get("refreshTask"));
@@ -161,21 +177,41 @@ export function EditorClient({ id }: { id: string }) {
   useEffect(() => {
     let cancelled = false;
     const loadAbort = new AbortController();
+    lifecycleRef.current = loadAbort;
     loadedRef.current = false;
     setDraft(null);
     setLoadError(null);
     setSaveStatus("clean");
+    setSlots(null);
+    setAdPreviewState("loading");
+    setEditorial(null);
+    setEditorialLoadError(null);
+    setEditorialSnapshot(null);
+    setRepairJob(null);
+    setActionMessage(null);
+    setAssistResult(null);
     fetch(`/api/drafts/${id}`, { signal: loadAbort.signal })
       .then(async (r) => {
         const data = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(data.message ?? data.error ?? `HTTP ${r.status}`);
         return data as DraftFull;
       })
-      .then((d: DraftFull) => {
+      .then((loaded: DraftFull) => {
         if (!cancelled) {
+          // Legacy rows may contain nulls; use the same local values for the form and save baseline.
+          const d: DraftFull = {
+            ...loaded,
+            title: loaded.title ?? "",
+            body_md: loaded.body_md ?? "",
+            meta_description: loaded.meta_description ?? "",
+            tags: loaded.tags ?? "",
+            tistory_category: loaded.tistory_category ?? "",
+          };
           revisionRef.current = d.revision;
           lastSavedContentRef.current = serializeDraft(d);
           setDraft(d);
+          // Bind reviews to the loaded content, never to edits made while GET is pending.
+          setEditorialSnapshot(editorialContent(d));
           setSavedAt(parseDbDate(d.auto_saved_at ?? d.updated_at));
           loadedRef.current = true;
         }
@@ -185,48 +221,64 @@ export function EditorClient({ id }: { id: string }) {
           setLoadError(err instanceof Error ? err.message : String(err));
         }
       });
+    // Read only the enablement flag; never load live ads or probe paid health APIs.
+    fetchJson<{ adsenseEnabled?: unknown }>("/api/settings", { signal: loadAbort.signal, cache: "no-store" })
+      .then((settings) => {
+        if (!cancelled) setAdPreviewState(typeof settings.adsenseEnabled === "boolean"
+          ? settings.adsenseEnabled ? "enabled" : "disabled" : "unknown");
+      })
+      .catch(() => { if (!cancelled) setAdPreviewState("error"); });
+
     // 캐시된 썸네일이 있으면 자동 로드 (페이지 새로고침·재방문 시 유지)
-    fetch(`/api/drafts/${id}/thumbnails`, { method: "GET" })
-      .then((r) => r.json())
+    fetchJson<{ slots: SlotState[] | null }>(`/api/drafts/${id}/thumbnails`, { signal: loadAbort.signal })
       .then((data: { slots: SlotState[] | null }) => {
         if (!cancelled && data.slots && data.slots.length > 0) {
-          setSlots(data.slots);
+          // Keep raw generation state; preview/gallery derive eligibility from the current body.
+          // A late initial GET must not overwrite an in-progress regeneration.
+          setSlots((current) => current ?? data.slots!.map((slot) => slot.status === "pending"
+            ? { ...slot, status: "failed", error: "진행 상태를 확인할 수 없습니다. 다시 생성해주세요." }
+            : slot));
         }
       })
-      .catch(() => {});
+      .catch((err) => { if (!cancelled) setThumbError(String(err)); });
 
-    fetch(`/api/drafts/${id}/links`)
+    fetch(`/api/drafts/${id}/links`, { signal: loadAbort.signal })
       .then((r) => r.json())
       .then((data: { candidates?: LinkCandidate[] }) => {
         if (!cancelled) setLinks(data.candidates ?? []);
       })
       .catch(() => {});
 
-    fetch(`/api/drafts/${id}/versions`)
+    fetch(`/api/drafts/${id}/versions`, { signal: loadAbort.signal })
       .then((r) => r.json())
       .then((data: { versions?: DraftVersionRow[] }) => {
         if (!cancelled) setVersions(data.versions ?? []);
       })
       .catch(() => {});
 
-    fetch(`/api/drafts/${id}/editorial`)
-      .then((r) => r.json())
+    fetchJson<EditorialDetail>(`/api/drafts/${id}/editorial`, { signal: loadAbort.signal })
       .then((data: EditorialDetail) => {
         if (cancelled) return;
+        if (!data || typeof data !== "object" || !("current" in data) || !("repair" in data) || !("job" in data)) {
+          throw new Error("편집 평가 조회 응답 형식이 올바르지 않습니다.");
+        }
         setEditorial(data);
-        if (data.current) setEditorialSnapshot(editorialContent(draftRef.current));
         if (data.job && ["pending", "running"].includes(data.job.status)) void pollEditorial(data.job.id);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setEditorialLoadError(String(err));
+          setActionMessage(`편집 평가 조회 실패: ${String(err)}`);
+        }
+      });
 
-    fetch(`/api/drafts/${id}/repair`)
-      .then((r) => r.json())
+    fetchJson<{ job?: RepairJobView | null }>(`/api/drafts/${id}/repair`, { signal: loadAbort.signal })
       .then((data: { job?: RepairJobView | null }) => {
         if (cancelled || !data.job) return;
         setRepairJob(data.job);
         if (data.job.status === "pending" || data.job.status === "running") void pollRepair(data.job.id);
       })
-      .catch(() => {});
+      .catch((err) => { if (!cancelled) setActionMessage(`수리 조회 실패: ${String(err)}`); });
 
     return () => {
       cancelled = true;
@@ -302,7 +354,7 @@ export function EditorClient({ id }: { id: string }) {
   async function persistDraft(payload: DraftFull, autoSave: boolean, snapshot: boolean) {
     if (saveInFlightRef.current) {
       if (autoSave) return false;
-      await saveInFlightRef.current;
+      if (!(await saveInFlightRef.current)) return false;
       payload = draftRef.current ?? payload;
     }
 
@@ -357,7 +409,7 @@ export function EditorClient({ id }: { id: string }) {
           ? serializeDraft(draftRef.current) === serialized
           : true;
         setSaveStatus(stillCurrent ? "saved" : "dirty");
-        if (data.snapshot) await loadVersions();
+        if (data.snapshot) void loadVersions().catch(() => {});
         return true;
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return false;
@@ -386,17 +438,36 @@ export function EditorClient({ id }: { id: string }) {
     }
   }
 
+  async function saveLatest(): Promise<boolean> {
+    if (saveInFlightRef.current && !(await saveInFlightRef.current)) return false;
+    if (saveStatusRef.current === "conflict") return false;
+    while (draftRef.current && (
+      serializeDraft(draftRef.current) !== lastSavedContentRef.current || saveStatusRef.current === "error"
+    )) {
+      if (!(await persistDraft(draftRef.current, false, false))) return false;
+      if (draftRef.current && serializeDraft(draftRef.current) === lastSavedContentRef.current) break;
+    }
+    return Boolean(draftRef.current) && !lifecycleRef.current?.signal.aborted;
+  }
+
+  async function goBack() {
+    if (leaving) return;
+    setLeaving(true);
+    if (await saveLatest()) router.push("/");
+    else setLeaving(false);
+  }
+
   // "발행" → 발행대기(ready) 상태로 전환. 실제 티스토리 업로드는
   // 메인 페이지의 "예약 발행 실행"이 일괄 처리한다.
   async function startPublish() {
-    if (!draft || publishing) return;
+    if (!draft || publishing || !canMoveToReady) return;
     if (!draft.selected_thumbnail_key) {
       alert("대표 이미지를 먼저 생성·선택해주세요.");
       return;
     }
     setPublishing(true);
     try {
-      if (!(await save(true))) return;
+      if (!(await saveLatest())) return;
       const res = await fetch(`/api/publish/ready/${id}`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -404,7 +475,9 @@ export function EditorClient({ id }: { id: string }) {
         return;
       }
       // 메인으로 이동 — 발행대기 섹션에서 확인.
-      window.location.href = "/";
+      if (await saveLatest()) router.push("/");
+    } catch (err) {
+      setActionMessage(`발행대기 전환 실패: ${String(err)}`);
     } finally {
       setPublishing(false);
     }
@@ -416,6 +489,11 @@ export function EditorClient({ id }: { id: string }) {
     setThumbError(null);
     const abort = new AbortController();
     thumbAbortRef.current = abort;
+    if (!(await saveLatest()) || abort.signal.aborted) {
+      setThumbLoading(false);
+      thumbAbortRef.current = null;
+      return;
+    }
     // 즉시 메인 이미지 슬롯을 pending으로 표시 → 사용자에게 진행감 부여
     const startedAt = Date.now();
     setSlots(
@@ -447,7 +525,7 @@ export function EditorClient({ id }: { id: string }) {
             error: string | null;
             revision: number | null;
           };
-          if (p.revision !== null) acceptServerThumbnail(p.key, p.revision);
+          if (typeof p.revision === "number") acceptServerThumbnail(p.key, p.revision);
           setSlots((prev) =>
             (prev ?? []).map((s) =>
               s.key === p.key
@@ -470,6 +548,9 @@ export function EditorClient({ id }: { id: string }) {
       if (err instanceof Error && err.name === "AbortError") return;
       setThumbError(err instanceof Error ? err.message : String(err));
     } finally {
+      setSlots((prev) => prev?.map((slot) => slot.status === "pending"
+        ? { ...slot, status: "failed", error: abort.signal.aborted ? "생성이 취소되었습니다." : "생성이 완료되지 않았습니다. 다시 시도해주세요." }
+        : slot) ?? null);
       if (thumbAbortRef.current === abort) thumbAbortRef.current = null;
       setThumbLoading(false);
     }
@@ -477,64 +558,75 @@ export function EditorClient({ id }: { id: string }) {
 
   async function startRepair() {
     if (!draft || repairJob?.status === "pending" || repairJob?.status === "running") return;
-    if (!(await save(true))) return;
-    const res = await fetch(`/api/drafts/${id}/repair`, { method: "POST" });
-    const data = (await res.json().catch(() => ({}))) as { job?: RepairJobView; error?: string };
-    if (!res.ok || !data.job) {
-      alert(data.error ?? "자동 수리 작업을 시작하지 못했습니다.");
-      return;
+    if (!(await saveLatest())) return;
+    const signal = lifecycleRef.current?.signal;
+    try {
+      const data = await fetchJson<{ job: RepairJobView }>(`/api/drafts/${id}/repair`, { method: "POST", signal });
+      if (signal?.aborted) return;
+      setRepairJob(data.job);
+      void pollRepair(data.job.id);
+    } catch (err) {
+      if (!signal?.aborted) setActionMessage(`수리 시작 실패: ${String(err)}`);
     }
-    setRepairJob(data.job);
-    void pollRepair(data.job.id);
   }
 
   async function pollRepair(jobId: number) {
-    for (;;) {
-      const res = await fetch(`/api/drafts/repair/jobs/${jobId}`);
-      const job = (await res.json()) as RepairJobView;
-      setRepairJob(job);
-      if (["succeeded", "failed", "cancelled"].includes(job.status)) {
-        if (job.status === "succeeded") window.location.reload();
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
+    const signal = lifecycleRef.current?.signal;
+    if (!signal || signal.aborted) return;
+    await poll({
+      signal, intervalMs: 1500,
+      request: (signal) => fetchJson<RepairJobView>(`/api/drafts/repair/jobs/${jobId}`, { signal }),
+      onValue: (job) => {
+        setRepairJob(job);
+        if (job.status === "succeeded") setActionMessage("수리가 완료되었습니다. 현재 편집은 유지됩니다. 서버 결과는 이 글을 새 탭에서 열어 확인하세요.");
+        if (job.status === "failed") setActionMessage(`수리 실패: ${job.error}`);
+      },
+      shouldContinue: (job) => job.status === "pending" || job.status === "running",
+      onError: (err) => setActionMessage(`수리 상태 확인 실패 (재시도 중): ${String(err)}`),
+    });
   }
 
   async function cancelRepair() {
     if (!repairJob) return;
-    await fetch(`/api/drafts/repair/jobs/${repairJob.id}`, { method: "DELETE" });
+    await fetchJson(`/api/drafts/repair/jobs/${repairJob.id}`, { method: "DELETE", signal: lifecycleRef.current?.signal })
+      .catch((err) => { if (!lifecycleRef.current?.signal.aborted) setActionMessage(`수리 취소 실패: ${String(err)}`); });
   }
 
   async function startEditorialReview() {
     if (!draft || editorial?.job?.status === "pending" || editorial?.job?.status === "running") return;
-    if (!(await save(true))) return;
-    const res = await fetch(`/api/drafts/${id}/editorial`, { method: "POST" });
-    const data = (await res.json().catch(() => ({}))) as { job?: EditorialJobView; error?: string };
-    if (!res.ok || !data.job) {
-      alert(data.error ?? "독립 편집 평가를 시작하지 못했습니다.");
-      return;
+    if (!(await saveLatest())) return;
+    const signal = lifecycleRef.current?.signal;
+    try {
+      const data = await fetchJson<{ job: EditorialJobView }>(`/api/drafts/${id}/editorial`, { method: "POST", signal });
+      if (signal?.aborted) return;
+      setEditorialLoadError(null);
+      setEditorial((current) => ({ ...current, current: current?.current ?? null, repair: current?.repair ?? null, job: data.job }));
+      void pollEditorial(data.job.id);
+    } catch (err) {
+      if (!signal?.aborted) setActionMessage(`평가 시작 실패: ${String(err)}`);
     }
-    setEditorial((current) => ({ current: current?.current ?? null, repair: current?.repair ?? null, job: data.job! }));
-    void pollEditorial(data.job.id);
   }
 
   async function pollEditorial(jobId: number) {
-    for (;;) {
-      const res = await fetch(`/api/drafts/editorial/jobs/${jobId}`);
-      const job = (await res.json()) as EditorialJobView;
-      setEditorial((current) => ({ current: current?.current ?? null, repair: current?.repair ?? null, job }));
-      if (["succeeded", "failed", "cancelled"].includes(job.status)) {
-        if (job.status === "succeeded") window.location.reload();
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
+    const signal = lifecycleRef.current?.signal;
+    if (!signal || signal.aborted) return;
+    await poll({
+      signal, intervalMs: 1500,
+      request: (signal) => fetchJson<EditorialJobView>(`/api/drafts/editorial/jobs/${jobId}`, { signal }),
+      onValue: (job) => {
+        setEditorial((current) => ({ ...current, current: current?.current ?? null, repair: current?.repair ?? null, job }));
+        if (job.status === "succeeded") setActionMessage("편집 평가가 완료되었습니다. 현재 편집은 유지됩니다. 서버 결과는 이 글을 새 탭에서 열어 확인하세요.");
+        if (job.status === "failed") setActionMessage(`평가 실패: ${job.error}`);
+      },
+      shouldContinue: (job) => job.status === "pending" || job.status === "running",
+      onError: (err) => setActionMessage(`평가 상태 확인 실패 (재시도 중): ${String(err)}`),
+    });
   }
 
   async function cancelEditorialReview() {
     if (!editorial?.job) return;
-    await fetch(`/api/drafts/editorial/jobs/${editorial.job.id}`, { method: "DELETE" });
+    await fetchJson(`/api/drafts/editorial/jobs/${editorial.job.id}`, { method: "DELETE", signal: lifecycleRef.current?.signal })
+      .catch((err) => { if (!lifecycleRef.current?.signal.aborted) setActionMessage(`평가 취소 실패: ${String(err)}`); });
   }
 
   function cancelThumbnails() {
@@ -543,16 +635,28 @@ export function EditorClient({ id }: { id: string }) {
 
   // 단일 슬롯 재생성 — 실패한 슬롯만 다시 시도. 다른 슬롯에는 영향 없음.
   async function regenerateSlot(key: SlotKey) {
+    if (thumbLoading) return;
+    setThumbLoading(true);
+    const abort = new AbortController();
+    thumbAbortRef.current = abort;
+    if (!(await saveLatest()) || abort.signal.aborted) {
+      setThumbLoading(false);
+      thumbAbortRef.current = null;
+      return;
+    }
     setSlots((prev) =>
-      (prev ?? []).map((s) =>
+      SLOT_DEFAULTS.map((defaults) => prev?.find((slot) => slot.key === defaults.key) ?? {
+        ...defaults, status: "failed" as const, error: "아직 생성하지 않았습니다.",
+      }).map((s) =>
         s.key === key
-          ? { ...s, status: "pending" as const, error: undefined, startedAt: Date.now() }
+          ? { ...s, status: "pending" as const, candidate: undefined, error: undefined, startedAt: Date.now() }
           : s
       )
     );
     try {
       const res = await fetch(`/api/drafts/${id}/thumbnails/${key}`, {
         method: "POST",
+        signal: abort.signal,
       });
       const data = (await res.json()) as {
         key: SlotKey;
@@ -562,7 +666,7 @@ export function EditorClient({ id }: { id: string }) {
         revision: number | null;
       };
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      if (data.revision !== null) acceptServerThumbnail(key, data.revision);
+      if (typeof data.revision === "number") acceptServerThumbnail(key, data.revision);
       setSlots((prev) =>
         (prev ?? []).map((s) =>
           s.key === key
@@ -582,11 +686,14 @@ export function EditorClient({ id }: { id: string }) {
             ? {
                 ...s,
                 status: "failed" as const,
-                error: err instanceof Error ? err.message : String(err),
+                error: abort.signal.aborted ? "생성이 취소되었습니다." : String(err),
               }
             : s
         )
       );
+    } finally {
+      if (thumbAbortRef.current === abort) thumbAbortRef.current = null;
+      setThumbLoading(false);
     }
   }
 
@@ -620,22 +727,32 @@ export function EditorClient({ id }: { id: string }) {
       return;
     }
     setAssistLoading(action);
+    setAssistResult(null);
+    const snapshot = draft.body_md;
+    const signal = lifecycleRef.current?.signal;
     try {
       const res = await fetch(`/api/drafts/${id}/assist`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify({ action, text: selected }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "AI 보조 실패");
-      const next = draft.body_md.slice(0, start) + data.result + draft.body_md.slice(end);
-      setDraft({ ...draft, body_md: next });
+      if (signal?.aborted) return;
+      if (typeof data.result !== "string") throw new Error("AI 응답에 결과가 없습니다.");
+      if (draftRef.current?.body_md !== snapshot) {
+        setAssistResult(data.result);
+        return;
+      }
+      const next = snapshot.slice(0, start) + data.result + snapshot.slice(end);
+      setDraft((current) => current?.body_md === snapshot ? { ...current, body_md: next } : current);
       requestAnimationFrame(() => {
         textarea?.focus();
         textarea?.setSelectionRange(start, start + data.result.length);
       });
     } catch (err) {
-      alert(err instanceof Error ? err.message : String(err));
+      if (!signal?.aborted) setActionMessage(`AI 보조 실패: ${String(err)}`);
     } finally {
       setAssistLoading(null);
     }
@@ -684,20 +801,21 @@ export function EditorClient({ id }: { id: string }) {
   }
 
   return (
-    <div className="flex h-screen flex-col bg-zinc-50 dark:bg-zinc-950">
-      <header className="border-b bg-white dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="mx-auto flex max-w-[1600px] items-center justify-between px-4 py-3">
+    <div className="flex h-screen flex-col overflow-y-auto bg-zinc-50 dark:bg-zinc-950">
+      <header className="shrink-0 border-b bg-white dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 py-3">
           <div className="flex items-center gap-3">
-            <Link
-              href="/"
+            <button
+              onClick={goBack}
+              disabled={leaving}
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
             >
-              <ArrowLeft className="h-4 w-4" /> 뒤로
-            </Link>
+              <ArrowLeft className="h-4 w-4" /> {leaving ? "저장 후 이동 중..." : "뒤로"}
+            </button>
             <span className="text-xs text-zinc-400">|</span>
             <span className="text-xs text-zinc-500">{draft.topic_category}</span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 whitespace-nowrap">
             <span
               role="status"
               aria-live="polite"
@@ -709,25 +827,34 @@ export function EditorClient({ id }: { id: string }) {
             </span>
             <button
               onClick={() => save()}
-              disabled={saving}
+              disabled={saving || leaving || publishing}
               className="inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
             >
               <Save className="h-3.5 w-3.5" /> {saving ? "저장 중..." : "저장"}
             </button>
             <button
               onClick={startPublish}
-              disabled={publishing || !canMoveToReady}
+              disabled={leaving || publishing || !canMoveToReady}
               className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-              title={canMoveToReady ? "발행대기로 보내기 — 메인에서 예약 발행 실행" : "대표 이미지, deterministic 품질, 독립 편집 PASS가 필요합니다."}
+              title={publishExplanation}
             >
               <Send className="h-3.5 w-3.5" /> {publishing ? "처리 중..." : "발행대기로"}
             </button>
           </div>
         </div>
+        {saveMessage && <p role="alert" className="px-4 pb-2 text-xs text-red-600">저장하지 못했습니다: {saveMessage} 현재 편집은 유지됩니다. 저장 버튼으로 다시 시도하세요.</p>}
+        {actionMessage && <p role="alert" className="px-4 pb-2 text-xs text-amber-700">{actionMessage}
+          {(repairJob?.status === "succeeded" || editorial?.job?.status === "succeeded") && (
+            <a href={`/edit/${id}`} target="_blank" rel="noreferrer" className="ml-2 underline">서버 결과 새 탭에서 보기</a>
+          )}
+        </p>}
+        {(draft.topic_status === "scheduled" || draft.topic_status === "published") && (
+          <p className="px-4 pb-2 text-xs font-medium text-amber-700">로컬 초안만 수정합니다. 티스토리의 예약·발행 글에는 반영되지 않습니다.</p>
+        )}
       </header>
 
-      <div className="border-b bg-white dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="mx-auto max-w-[1600px] space-y-2 px-4 py-3">
+      <div inert={leaving || publishing} className="max-h-[390px] shrink-0 overflow-y-auto border-b bg-white dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="mx-auto max-w-[1600px] space-y-2 px-4 py-2">
           {refreshTaskId && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900 dark:border-cyan-900 dark:bg-cyan-950 dark:text-cyan-100">
               <div>
@@ -780,6 +907,7 @@ export function EditorClient({ id }: { id: string }) {
           </div>
           <ThumbnailSection
             slots={slots}
+            bodyMarkdown={draft.body_md}
             loading={thumbLoading}
             error={thumbError}
             onGenerate={generateThumbnails}
@@ -790,24 +918,41 @@ export function EditorClient({ id }: { id: string }) {
             onSelect={selectThumbnail}
             onRegenerateSlot={regenerateSlot}
           />
-          <QualityPanel
-            checks={qualityChecks}
-            blocks={qualityBlocks}
-            warnings={qualityWarnings}
-            hasThumbnail={Boolean(draft.selected_thumbnail_key)}
-            qualityState={draft.quality_state}
-            qualityReasons={draft.quality_reasons}
-            repairJob={repairJob}
-            onRepair={startRepair}
-            onCancelRepair={cancelRepair}
-          />
-          <EditorialPanel
-            required={Boolean(draft.editorial_policy_version)}
-            detail={editorial}
-            currentContent={editorialSnapshot === editorialContent(draft)}
-            onReview={startEditorialReview}
-            onCancel={cancelEditorialReview}
-          />
+          <div className="grid grid-cols-2 items-start gap-2">
+            <details className="rounded-md border border-zinc-200 dark:border-zinc-700">
+              <summary className="cursor-pointer px-3 py-1.5 text-xs">
+                발행 전 확인 · 필수 {qualityBlocks}개 · 권고 {qualityWarnings}개
+                {draft.quality_state === "RESEARCH_REQUIRED" && <span className="mt-1 block break-words text-amber-800 dark:text-amber-300">추가 조사 필요 (RESEARCH_REQUIRED) · {parseReasons(draft.quality_reasons).join(" / ") || "공식 근거 수집 필요"} · 근거 보완 후 수동 검토</span>}
+                {repairJob?.status === "failed" && <span className="mt-1 block break-words text-red-700 dark:text-red-300">자동 수리 실패 · {repairJob.error || "수리를 완료하지 못했습니다."} · 사유 확인 후 직접 수정 또는 재시도</span>}
+              </summary>
+              <p className="px-3 py-1 text-xs text-amber-700">{publishExplanation}</p>
+              <QualityPanel
+                checks={qualityChecks}
+                blocks={qualityBlocks}
+                warnings={qualityWarnings}
+                hasThumbnail={Boolean(draft.selected_thumbnail_key)}
+                qualityState={draft.quality_state}
+                qualityReasons={draft.quality_reasons}
+                repairJob={repairJob}
+                onRepair={startRepair}
+                onCancelRepair={cancelRepair}
+              />
+            </details>
+            <details className="rounded-md border border-zinc-200 dark:border-zinc-700">
+              <summary className="cursor-pointer px-3 py-1.5 text-xs" aria-live="polite">
+                <span className={`font-semibold ${editorialStatus.passed ? "text-emerald-700 dark:text-emerald-300" : "text-amber-800 dark:text-amber-300"}`}>독립 편집 평가 · {editorialStatus.label}</span>
+                <span className="ml-2 text-zinc-500">{editorialStatus.action}</span>
+                {editorialStatus.reason && <span className="mt-1 block break-words text-zinc-600 dark:text-zinc-300">{editorialStatus.reason}</span>}
+              </summary>
+              <EditorialPanel
+                detail={editorial}
+                currentContent={editorialCurrent}
+                status={editorialStatus}
+                onReview={startEditorialReview}
+                onCancel={cancelEditorialReview}
+              />
+            </details>
+          </div>
           {zoomTarget && (
             <ThumbnailLightbox
               candidate={zoomTarget}
@@ -820,16 +965,28 @@ export function EditorClient({ id }: { id: string }) {
         </div>
       </div>
 
-      <main className="mx-auto grid w-full max-w-[1600px] flex-1 grid-cols-1 gap-0 overflow-hidden lg:grid-cols-[1fr_1fr_340px]">
-        <section className="overflow-y-auto border-r bg-white p-7 dark:border-zinc-800 dark:bg-zinc-900">
-          <article className="prose prose-zinc max-w-none dark:prose-invert prose-headings:tracking-tight prose-p:leading-8 prose-li:leading-8">
+      <main inert={leaving || publishing} className="mx-auto grid min-h-[450px] w-full max-w-[1600px] flex-none grid-cols-1 gap-0 lg:flex-1 lg:grid-cols-[1fr_1fr_260px] lg:overflow-hidden">
+        <section aria-label="본문 미리보기" className="h-[550px] overflow-y-auto border-r bg-white p-7 lg:h-auto lg:min-h-0 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="mb-4 border-b pb-3 text-xs text-zinc-500 dark:border-zinc-800">
+            <h2 className="font-semibold text-zinc-700 dark:text-zinc-300">발행 구성 미리보기</h2>
+            <p className="mt-1">본문·이미지·광고의 배치 규칙을 공유합니다. 스킨과 실제 광고 노출·크기는 다를 수 있습니다.</p>
+            <p className="mt-1">선택된 대표 이미지와 준비된 삽화만 표시합니다. 삽화는 선택 사항이며 본문 섹션 3개부터 배치합니다. 파일 검증·업로드 실패 시 제외될 수 있습니다.</p>
+            <p className="mt-1" aria-live="polite">
+              {adPreviewState === "loading" ? "광고 설정 확인 중..."
+                : adPreviewState === "enabled" ? "광고 켜짐 · 섹션 3개부터 자리표시자만 표시합니다."
+                : adPreviewState === "disabled" ? "광고 꺼짐 · 자리표시자를 표시하지 않습니다."
+                : adPreviewState === "error" ? "광고 설정 조회 실패 · 배치를 확인할 수 없습니다. 새로고침해 다시 확인하세요."
+                : "광고 설정 알 수 없음 · 자리표시자를 표시하지 않습니다."}
+            </p>
+          </div>
+          <article className="prose prose-sm prose-zinc max-w-none dark:prose-invert prose-headings:tracking-tight prose-p:leading-7 prose-li:leading-7">
             <h1>{draft.title}</h1>
-            {/* 발행용 HTML을 그대로 렌더 — 인라인 스타일 포함이라 실제 발행 결과와 동일 */}
+            {/* Escaped article HTML and local images only; ads are inert placeholders. */}
             <div dangerouslySetInnerHTML={{ __html: previewHtml }} />
           </article>
         </section>
 
-        <section className="overflow-hidden bg-zinc-50 dark:bg-zinc-950">
+        <section className="flex min-h-[400px] flex-col overflow-hidden bg-zinc-50 lg:min-h-0 dark:bg-zinc-950">
           <div className="flex flex-wrap items-center gap-1 border-b bg-white px-3 py-2 text-sm dark:border-zinc-800 dark:bg-zinc-900">
             <span className="mr-1 text-zinc-500">선택 문단 AI 보조</span>
             <AssistButton label="쉽게" action="easy" loading={assistLoading} onClick={assist} />
@@ -837,12 +994,19 @@ export function EditorClient({ id }: { id: string }) {
             <AssistButton label="표" action="table" loading={assistLoading} onClick={assist} />
             <AssistButton label="자연스럽게" action="humanize" loading={assistLoading} onClick={assist} />
           </div>
+          {assistResult !== null && (
+            <div className="shrink-0 border-b border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              <p>요청 중 본문이 변경되어 AI 결과를 적용하지 않았습니다. 필요한 부분만 복사해 사용하세요.</p>
+              <textarea aria-label="미적용 AI 결과" readOnly value={assistResult} className="mt-2 h-20 w-full resize-y rounded border bg-white p-2" />
+              <button onClick={() => setAssistResult(null)} className="mt-1 underline">결과 닫기</button>
+            </div>
+          )}
           <textarea
             aria-label="본문 Markdown"
             ref={textareaRef}
             value={draft.body_md}
             onChange={(e) => setDraft({ ...draft, body_md: e.target.value })}
-            className="h-[calc(100%-45px)] w-full resize-none bg-transparent p-6 text-[15px] leading-8 outline-none"
+            className="min-h-0 w-full flex-1 resize-none bg-transparent p-6 text-[15px] leading-8 outline-none"
             spellCheck={false}
           />
         </section>
@@ -939,7 +1103,7 @@ function QualityPanel({
   onRepair,
   onCancelRepair,
 }: {
-  checks: ContentQualityCheck[];
+  checks: PublishPlanCheck[];
   blocks: number;
   warnings: number;
   hasThumbnail: boolean;
@@ -956,10 +1120,10 @@ function QualityPanel({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className={`text-base font-black ${ready ? "text-emerald-900 dark:text-emerald-100" : "text-amber-900 dark:text-amber-100"}`}>
-            {ready ? "발행 가능" : "발행 전 확인 필요"}
+            {ready ? "필수 조건 충족 · 권고 확인" : "발행 전 확인 필요"}
           </h2>
           <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-300">
-            Block {blocks}개 · Warn {warnings}개 · 대표 이미지 {hasThumbnail ? "선택됨" : "필요"}
+            필수 미충족 {blocks}개 · 권고 {warnings}개 · 대표 이미지 {hasThumbnail ? "선택됨" : "필요"}
           </p>
           <p className="mt-1 text-xs font-semibold text-zinc-700 dark:text-zinc-200">
             품질 상태: {qualityState ?? "LEGACY"}
@@ -967,8 +1131,8 @@ function QualityPanel({
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <QualityBadge label="Block" value={blocks} tone={blocks > 0 ? "red" : "emerald"} />
-          <QualityBadge label="Warn" value={warnings} tone={warnings > 0 ? "amber" : "emerald"} />
+          <QualityBadge label="필수" value={blocks} tone={blocks > 0 ? "red" : "emerald"} />
+          <QualityBadge label="권고" value={warnings} tone={warnings > 0 ? "amber" : "emerald"} />
           <QualityBadge label="체크" value={checks.length} tone="zinc" />
           {qualityState && !["PASSED", "PASSED_WITH_WARNINGS"].includes(qualityState) && (
             <button
@@ -989,11 +1153,11 @@ function QualityPanel({
       {visible.length > 0 ? (
         <div className="mt-3 flex flex-wrap gap-1.5">
           {visible.map((check) => (
-            <span key={`${check.area}-${check.label}`} className={check.level === "block"
+            <span key={`${check.area}-${check.label}`} className={publishHardBlocks([check]).length
               ? "rounded-full bg-red-100 px-2.5 py-1 text-xs font-medium text-red-800 dark:bg-red-950 dark:text-red-100"
               : "rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-100"}
             >
-              {check.label}: {check.detail}
+              {publishHardBlocks([check]).length ? "필수" : "권고"} · {check.label}: {check.detail}
             </span>
           ))}
         </div>
@@ -1015,31 +1179,79 @@ const EDITORIAL_SCORE_LABELS: Record<keyof EditorialReviewView["scores"], string
   structure: "구조",
 };
 
+function describeEditorialStatus(detail: EditorialDetail | null, currentContent: boolean, loadError: string | null) {
+  const status = (label: string, reason: string, action: string, passed = false) => ({ label, reason, action, passed });
+  if (loadError) return status("조회 실패", loadError, "새 탭에서 다시 열어 상태 확인");
+  if (!detail) return status("상태 확인 중", "", "저장된 평가를 불러오는 중");
+  const job = detail.job;
+  if (job?.status === "pending" || job?.status === "running") {
+    return status("검토 중", job.progress?.message ?? "편집 평가 진행 중", "완료 후 결과 확인");
+  }
+  if (job?.status === "failed") return status("평가 실패", job.error ?? "평가를 완료하지 못했습니다.", "실패 사유 확인 후 평가 재시도");
+  if (job?.status === "cancelled") return status("검토 취소됨", "평가가 완료되지 않았습니다.", "필요하면 독립 평가 실행");
+  const review = currentContent ? detail.current : detail.reviews?.[0] ?? detail.current;
+  const completed = job?.status === "succeeded";
+  const verdict = completed ? job.result?.verdict : review?.verdict;
+  const repairOutcome = completed ? job.result?.repairOutcome : detail.repair?.outcome;
+  const repairLabel = repairOutcome === "malformed" ? "수정 실패 (응답 형식 오류)"
+    : repairOutcome === "guard_rejected" ? "수정 거부 (보존 검사)"
+    : repairOutcome === "unchanged" ? "수정 미반영"
+    : repairOutcome === "failed" ? "수정 실패" : "";
+  const reasons = completed ? [] : [
+    ...(review?.validationError ? [review.validationError] : []),
+    ...(detail.repair?.reasons ?? []),
+    ...(review?.findings.filter((finding) => finding.severity === "block").map((finding) => finding.detail) ?? []),
+  ];
+  if (!reasons.length && !completed && review?.findings[0]) reasons.push(review.findings[0].detail);
+  const stale = Boolean(review) && !currentContent && !completed;
+  const label = [
+    stale ? "검토 후 변경됨" : "",
+    verdict === "RESEARCH_REQUIRED" ? "추가 조사 필요 (RESEARCH_REQUIRED)"
+      : review?.validationError && !completed ? "평가 응답 오류"
+      : verdict === "REJECTED" ? "검토 반려 (REJECTED)"
+      : verdict === "REPAIRABLE" ? "수정 필요"
+      : verdict === "PASS" ? stale ? "이전 PASS" : completed ? "서버 평가 PASS · 현재 편집 미확인" : "현재 본문 통과 (PASS)"
+      : completed ? "평가 완료 · 결과 확인 필요" : review ? "평가 확인 필요" : "미검토",
+    repairLabel,
+  ].filter(Boolean).join(" · ");
+  const action = completed ? "서버 결과 새 탭에서 확인"
+    : stale ? "현재 본문을 다시 검토"
+    : verdict === "RESEARCH_REQUIRED" ? "공식 근거 보완 후 수동 검토"
+    : repairLabel ? "수정 사유 확인 후 직접 수정"
+    : verdict === "REJECTED" ? "반려 사유 확인 후 내용 재작성"
+    : review?.validationError ? "응답 오류 확인 후 평가 재시도"
+    : verdict === "REPAIRABLE" ? "지적한 문장을 수정 후 재검토"
+    : verdict === "PASS" ? "최종 본문 확인"
+    : "필요하면 독립 평가 실행";
+  return status(label, [...new Set(reasons)].join(" / "), action,
+    verdict === "PASS" && currentContent && !completed && !repairLabel && !review?.validationError);
+}
+
 function EditorialPanel({
-  required,
   detail,
   currentContent,
+  status,
   onReview,
   onCancel,
 }: {
-  required: boolean;
   detail: EditorialDetail | null;
   currentContent: boolean;
+  status: ReturnType<typeof describeEditorialStatus>;
   onReview: () => void;
   onCancel: () => void;
 }) {
-  const review = currentContent ? detail?.current : null;
+  const review = currentContent && detail?.job?.status !== "succeeded" ? detail?.current : null;
   const running = detail?.job?.status === "pending" || detail?.job?.status === "running";
-  const passed = review?.verdict === "PASS";
+  const passed = status.passed;
   return (
     <section className={`rounded-xl border p-4 ${passed ? "border-emerald-200 bg-emerald-50 dark:border-emerald-900 dark:bg-emerald-950/40" : "border-violet-200 bg-violet-50 dark:border-violet-900 dark:bg-violet-950/30"}`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-base font-black">독립 편집 평가 {required ? "필수" : "선택"}</h2>
+          <h2 className="text-base font-black">독립 편집 평가 · 발행 필수 아님</h2>
           <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-300">
             {review
               ? `${review.verdict} · 신뢰도 ${(review.confidence * 100).toFixed(0)}% · ${review.independenceMode === "independent_model" ? "별도 모델" : "새 컨텍스트"}`
-              : currentContent ? "평가 없음" : "본문 변경 후 재평가 필요"}
+              : status.label}
           </p>
         </div>
         <div className="flex gap-2">

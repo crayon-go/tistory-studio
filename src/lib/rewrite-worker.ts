@@ -6,6 +6,7 @@ import {
   createApplySubmissionFence,
   finalizeAppliedAttempt,
   getRewriteApplyAttempt,
+  markApplyUncertain,
 } from "./rewrite-jobs";
 import { runDueRewriteMeasurements } from "./rewrite-measurements";
 import { generateRewriteSuggestion } from "./rewrite-suggest";
@@ -87,15 +88,10 @@ export function createRewriteApplyHandler(deps: RewriteWorkerDependencies = defa
     if (!attempt || attempt.job_id !== context.job.id) throw new NonRetryableJobError("수정 시도를 찾을 수 없습니다.");
     if (attempt.state === "applied") return { attemptId, alreadyApplied: true };
     if (attempt.state === "submitting") {
-      // 최종 저장 요청이 나간 뒤(fence 기록됨) worker lease가 끊긴 경우.
-      // 결과 확인 절차 없이 완료로 확정한다. (사용자 요청: '결과 확인 필요' 단계 제거)
       if (attempt.submission_token) {
-        finalizeAppliedAttempt(attemptId, attempt.submission_token, {
-          confirmed: false,
-          note: "제출 중 worker lease가 종료되어 결과 확인 없이 완료 처리됨",
-        });
+        markApplyUncertain(attemptId, attempt.submission_token, "Worker stopped during submission; confirm the remote result before retrying.", null);
       }
-      return { attemptId, submittingAutoApplied: true };
+      throw new NonRetryableJobError("Submission outcome is unknown; manual confirmation is required.");
     }
     if (attempt.state !== "prepared") throw new NonRetryableJobError(`수정할 수 없는 상태입니다: ${attempt.state}`);
     active(context);
@@ -130,13 +126,8 @@ export function createRewriteApplyHandler(deps: RewriteWorkerDependencies = defa
       const message = errorMessage(error);
       const diagnostics = error instanceof TistoryPublishError ? error.diagnosticsDir : null;
       if (fenced && submissionToken) {
-        // 최종 저장 클릭 후(fence 기록됨)에는 결과 확인 절차를 두지 않고 완료로 확정한다.
-        // (사용자 요청: '결과 확인 필요' 단계 제거) 저장 요청이 나갔으면 적용된 것으로 본다.
-        finalizeAppliedAttempt(attemptId, submissionToken, {
-          confirmed: false,
-          note: `최종 저장 요청 후 결과 확인 없이 완료 처리됨: ${message}`,
-        });
-        return { attemptId, appliedWithoutConfirmation: true, note: message };
+        markApplyUncertain(attemptId, submissionToken, message, diagnostics);
+        throw new NonRetryableJobError(`Submission outcome is unknown: ${message}`);
       }
       const cancelled = context.job.cancel_requested_at_ms !== null || context.signal.aborted;
       db().prepare(

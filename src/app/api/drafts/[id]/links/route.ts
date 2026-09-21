@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { rankLinkCandidates } from "@/lib/content-analysis";
+import { rankLinkCandidates, stripRelatedPostsSection } from "@/lib/content-analysis";
 import { publishedLinkSources } from "@/lib/internal-links";
 
 export async function GET(
@@ -22,7 +22,7 @@ export async function GET(
   if (!draft) return NextResponse.json({ error: "not found" }, { status: 404 });
 
   const rows = publishedLinkSources(draft.id);
-  const text = `${draft.title} ${draft.keyword ?? ""} ${draft.body_md}`;
+  const text = `${draft.title} ${draft.keyword ?? ""} ${stripRelatedPostsSection(draft.body_md ?? "")}`;
   const candidates = rankLinkCandidates(text, draft.category, rows, 5);
 
   return NextResponse.json({ candidates });

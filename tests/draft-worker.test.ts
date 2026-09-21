@@ -7,6 +7,8 @@ import type { ThumbnailCandidate, ThumbnailValidation, ThumbnailVisualBrief } fr
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-draft-worker-"));
 process.env.TISTORY_DATA_DIR = tmpDir;
+process.env.TISTORY_BLOG_URL = "https://example.tistory.com";
+let NonRetryableJobError: typeof import("../src/lib/job-worker").NonRetryableJobError;
 
 let dbMod: typeof import("../src/lib/db");
 let jobs: typeof import("../src/lib/jobs");
@@ -53,7 +55,9 @@ let repairMod: typeof import("../src/lib/draft-repair");
 let editorialMod: typeof import("../src/lib/draft-editorial");
 
 before(async () => {
+  ({ NonRetryableJobError } = await import("../src/lib/job-worker"));
   dbMod = await import("../src/lib/db");
+  assert.equal(dbMod.dataDir(), tmpDir);
   jobs = await import("../src/lib/jobs");
   draftRoute = await import("../src/app/api/draft/[topicId]/route");
   jobRoute = await import("../src/app/api/draft/jobs/[jobId]/route");
@@ -216,6 +220,193 @@ describe("draft durable enqueue and APIs", () => {
 });
 
 describe("draft worker handler", () => {
+  it("assembles repaired-topic links before one editorial evaluation and keeps its verdict current", async () => {
+    const conn = dbMod.db();
+    for (const [title, url] of [
+      ["Claude 가이드", "https://example.tistory.com/101"],
+      ["Docker 가이드", "https://example.tistory.com/102"],
+      ["Gemini 가이드", "https://example.tistory.com/103"],
+      ["Rust 가이드", "https://example.tistory.com/104"],
+    ]) {
+      const topicId = conn.prepare("INSERT INTO topics (title, category, status) VALUES (?, 'AI', 'published')").run(title).lastInsertRowid;
+      const draftId = conn.prepare("INSERT INTO drafts (topic_id, title, body_md) VALUES (?, ?, '')").run(topicId, title).lastInsertRowid;
+      conn.prepare("INSERT INTO posts (draft_id, tistory_url) VALUES (?, ?)").run(draftId, url);
+    }
+    const topicId = insertTopic("drafting");
+    conn.prepare("UPDATE topics SET title = 'Claude 사용법', keyword = 'Claude' WHERE id = ?").run(topicId);
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const deps = dependencies();
+    const generate = deps.generateDraft;
+    deps.generateDraft = async (...args) => {
+      const prompt = draftWorker.buildUserPrompt(args[0]);
+      assert.match(prompt, /https:\/\/example.tistory.com\/101/);
+      assert.doesNotMatch(prompt, /https:\/\/example.tistory.com\/102/);
+      const value = await generate(...args);
+      return {
+        ...value,
+        draft: { ...value.draft, title: "Claude 사용법", body_md: "Claude 본문\n\n## 함께 보면 좋은 글\n- [Gemini 가이드](https://example.tistory.com/103)\n" },
+        provenance: { evidenceBundle: { policyVersion: "2026-07-content-safety-v1", collectedAt: "2026-07-12", entries: [] }, collectionErrors: [], generatedAt: "2026-07-12", modelId: "test" },
+      };
+    };
+    deps.repairDraft = async ({ draftId, expectedRevision }) => {
+      const row = conn.prepare("SELECT body_md FROM drafts WHERE id = ?").get(draftId) as { body_md: string };
+      assert.doesNotMatch(row.body_md, /함께 보면 좋은 글/);
+      conn.prepare("UPDATE drafts SET title = 'Rust 설정', body_md = ?, revision = revision + 1 WHERE id = ?")
+        .run("Docker 네트워크를 구성합니다.\n\n## 함께 보면 좋은 글\n- [Gemini 가이드](https://example.tistory.com/103)\n", draftId);
+      const { inheritDraftContentAudit } = await import("../src/lib/content-audit-store");
+      inheritDraftContentAudit(conn, draftId, expectedRevision, expectedRevision + 1);
+      return { draftId, sourceRevision: expectedRevision, resultRevision: expectedRevision + 1, qualityState: "PASSED", changed: true, attempts: 1, remainingBlocks: [], imageRegenerated: false };
+    };
+    let editorialCalls = 0;
+    let evaluationCalls = 0;
+    let reviewedBody = "";
+    deps.editorialReview = async ({ draftId, expectedRevision, signal }) => {
+      editorialCalls++;
+      assert.equal(expectedRevision, 2);
+      return editorialMod.reviewDraft({ draftId, expectedRevision }, {
+        evaluate: async ({ content }) => {
+          evaluationCalls++;
+          reviewedBody = content.bodyMd;
+          assert.equal(content.title, "Rust 설정");
+          assert.equal((reviewedBody.match(/## 함께 보면 좋은 글/g) ?? []).length, 1);
+          assert.match(reviewedBody, /https:\/\/example.tistory.com\/102/);
+          assert.match(reviewedBody, /https:\/\/example.tistory.com\/104/);
+          assert.doesNotMatch(reviewedBody, /Claude|Gemini/);
+          return `<evaluation>${JSON.stringify({
+            scores: { taskCompletion: 4, factualDiscipline: 4, titleAlignment: 4, nonDeveloperFit: 4, naturalness: 4, structure: 4 },
+            findings: [], verdict: "PASS", confidence: 0.9,
+          })}</evaluation>`;
+        },
+        repair: async () => { assert.fail("links must not require another model call"); },
+      }, { signal });
+    };
+    let imageBody = "";
+    deps.generateThumbnails = async function* (input) {
+      assert.equal(input.title, "Rust 설정");
+      imageBody = input.bodyFull;
+      yield { key: "main", status: "failed", error: "test skip" };
+    };
+    const warnings: string[] = [];
+    const result = await draftWorker.createDraftJobHandler(deps)({
+      job: claim, payload: { topicId, expectedDraft: null }, signal: new AbortController().signal, heartbeat: () => true,
+      progress: (value) => {
+        const warning = (value.detail as { warning?: string } | undefined)?.warning;
+        if (warning) warnings.push(warning);
+        return true;
+      },
+    }) as { draftId: number };
+    const row = conn.prepare("SELECT title, meta_description, body_md, revision FROM drafts WHERE id = ?").get(result.draftId) as { title: string; meta_description: string; body_md: string; revision: number };
+    assert.equal(row.body_md, imageBody);
+    assert.equal(row.body_md, reviewedBody);
+    assert.equal((row.body_md.match(/## 함께 보면 좋은 글/g) ?? []).length, 1);
+    assert.match(row.body_md, /https:\/\/example.tistory.com\/102/);
+    assert.match(row.body_md, /https:\/\/example.tistory.com\/104/);
+    assert.doesNotMatch(row.body_md, /Claude|Gemini/);
+    assert.equal(row.revision, 2);
+    assert.ok(conn.prepare("SELECT 1 FROM draft_content_audits WHERE draft_id = ? AND draft_revision = ?").get(result.draftId, row.revision));
+    assert.equal(editorialCalls, 1);
+    assert.equal(evaluationCalls, 1);
+    assert.deepEqual(warnings, []);
+    assert.equal(editorialMod.currentEditorialReview(conn, {
+      draftId: result.draftId, title: row.title, metaDescription: row.meta_description, bodyMd: row.body_md,
+    })?.verdict, "PASS");
+  });
+
+  it("does not reassemble links after editorial changes the reviewed content", async () => {
+    const conn = dbMod.db();
+    const sourceTopic = insertTopic("published");
+    const sourceDraft = conn.prepare("INSERT INTO drafts (topic_id, title) VALUES (?, 'Docker 가이드')").run(sourceTopic).lastInsertRowid;
+    conn.prepare("INSERT INTO posts (draft_id, tistory_url) VALUES (?, 'https://example.tistory.com/501')").run(sourceDraft);
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const deps = dependencies();
+    const generate = deps.generateDraft;
+    deps.generateDraft = async (...args) => {
+      const value = await generate(...args);
+      return {
+        ...value, draft: { ...value.draft, body_md: "Docker 네트워크 설정" },
+        provenance: { evidenceBundle: { policyVersion: "2026-07-content-safety-v1", collectedAt: "2026-07-12", entries: [] }, collectionErrors: [], generatedAt: "2026-07-12", modelId: "test" },
+      };
+    };
+    const reviewedBody = "Docker 네트워크 설정\n\n## 함께 보면 좋은 글\n- [편집 평가에서 선택한 제목](https://example.tistory.com/501)\n";
+    deps.editorialReview = async ({ draftId, expectedRevision }) => {
+      const row = conn.prepare("SELECT body_md FROM drafts WHERE id = ?").get(draftId) as { body_md: string };
+      assert.match(row.body_md, /\[Docker 가이드\]/);
+      conn.prepare("UPDATE drafts SET body_md = ?, revision = revision + 1 WHERE id = ?").run(reviewedBody, draftId);
+      return { draftId, sourceRevision: expectedRevision, resultRevision: expectedRevision + 1, verdict: "PASS", confidence: 1, changed: true, repairOutcome: "repaired", reviewIds: [] };
+    };
+    deps.generateThumbnails = async function* (input) {
+      assert.equal(input.bodyFull, reviewedBody);
+      yield { key: "main", status: "failed", error: "test skip" };
+    };
+    const result = await draftWorker.createDraftJobHandler(deps)({ job: claim, payload: { topicId, expectedDraft: null }, signal: new AbortController().signal, heartbeat: () => true, progress: () => true }) as { draftId: number };
+    assert.deepEqual(conn.prepare("SELECT body_md, revision FROM drafts WHERE id = ?").get(result.draftId), { body_md: reviewedBody, revision: 2 });
+  });
+
+  it("ranks the humanized generated body rather than the original topic", async () => {
+    const sourceTopic = insertTopic("published");
+    const conn = dbMod.db();
+    const sourceDraft = conn.prepare("INSERT INTO drafts (topic_id, title) VALUES (?, 'Docker 가이드')").run(sourceTopic).lastInsertRowid;
+    conn.prepare("INSERT INTO posts (draft_id, tistory_url) VALUES (?, 'https://example.tistory.com/501')").run(sourceDraft);
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const deps = dependencies();
+    const humanize = deps.humanize;
+    deps.humanize = async (input) => ({ ...(await humanize(input)), body_md: "Docker 네트워크 설정" });
+    const result = await draftWorker.createDraftJobHandler(deps)({ job: claim, payload: { topicId, expectedDraft: null }, signal: new AbortController().signal, heartbeat: () => true, progress: () => true }) as { draftId: number };
+    const row = conn.prepare("SELECT body_md FROM drafts WHERE id = ?").get(result.draftId) as { body_md: string };
+    assert.match(row.body_md, /\[Docker 가이드\]\(https:\/\/example.tistory.com\/501\)/);
+  });
+
+  it("passes persisted reader intent, evidence needs, and freshness to generation", async () => {
+    const topicId = insertTopic("drafting");
+    const metadata = {
+      reader_problem: "회의록에서 실행 항목 찾기", search_intent: "howto",
+      evidence_required: "공식 내보내기 문서", why_now: "업무 절차 개선",
+      freshness_class: "evergreen", expires_at: null,
+    };
+    dbMod.db().prepare("UPDATE topics SET reader_problem = ?, search_intent = ?, evidence_required = ?, why_now = ?, freshness_class = ?, expires_at = ? WHERE id = ?")
+      .run(...Object.values(metadata), topicId);
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    assert.ok(claim);
+    const deps = dependencies();
+    const generate = deps.generateDraft;
+    deps.generateDraft = async (topic, ...args) => {
+      for (const [key, value] of Object.entries(metadata)) assert.equal(topic[key as keyof typeof topic], value);
+      const prompt = draftWorker.buildUserPrompt(topic);
+      for (const [key, value] of Object.entries(metadata)) {
+        assert.ok(prompt.includes(key));
+        if (value) assert.ok(prompt.includes(value));
+      }
+      assert.match(prompt, /검증된 사실이 아닙니다/);
+      return generate(topic, ...args);
+    };
+    await draftWorker.createDraftJobHandler(deps)({ job: claim, payload: { topicId, expectedDraft: null }, signal: new AbortController().signal, heartbeat: () => true, progress: () => true });
+  });
+
+  it("rejects expired queued jobs before any model or image call and recovers state", async () => {
+    for (const status of ["drafting", "queued"]) {
+      const topicId = insertTopic(status);
+      dbMod.db().prepare("UPDATE topics SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?").run(topicId);
+      const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+      const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+      assert.ok(claim);
+      const deps = dependencies();
+      deps.generateDraft = async () => { assert.fail("expired topic must not generate content"); };
+      deps.generateThumbnails = async function* () { assert.fail("expired topic must not generate images"); };
+      await assert.rejects(() => draftWorker.createDraftJobHandler(deps)({ job: claim, payload: { topicId, expectedDraft: null }, signal: new AbortController().signal, heartbeat: () => true, progress: () => true }), NonRetryableJobError);
+      assert.deepEqual(dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId), { status: "queued" });
+      assert.equal(dbMod.db().prepare("SELECT 1 FROM drafts WHERE topic_id = ?").get(topicId), undefined);
+    }
+  });
+
   it("persists a draft, reports all phases, and finishes in review", async () => {
     const topicId = insertTopic("drafting");
     const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
@@ -358,7 +549,7 @@ describe("draft worker handler", () => {
     });
     assert.equal(imageTitle, "응답 속도 안내");
     assert.equal(imageBody.includes("5~10초"), false);
-    assert.equal(imageBody.includes("환경과 절차에 따라"), true);
+    assert.equal(imageBody.includes("실행 환경에 따라"), true);
     assert.equal(imageBody.includes("결과 확인"), true);
     assert.deepEqual(order, ["deterministic", "editorial", "image"]);
   });

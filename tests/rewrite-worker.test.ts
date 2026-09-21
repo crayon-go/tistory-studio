@@ -74,7 +74,7 @@ describe("durable rewrite workers", () => {
     assert.equal((dbMod.db().prepare("SELECT completed_count FROM content_refresh_history").get() as { completed_count: number }).completed_count, 1);
   });
 
-  it("finalizes post-fence failures as applied without a confirmation step", async () => {
+  it("retains post-fence click failures as uncertain without recording success", async () => {
     const taskId = insertTask(true);
     const queued = rewriteJobs.enqueueRewriteApply(taskId);
     const first = rewriteWorker.createRewriteApplyHandler(dependencies({
@@ -84,11 +84,33 @@ describe("durable rewrite workers", () => {
       },
     }));
     await worker.runWorkerOnce({ owner: "test", handlers: { "rewrite.apply": first }, leaseMs: 10_000 });
-    // 최종 저장 클릭(fence) 이후 실패는 결과 확인 절차 없이 완료(applied)로 확정한다.
-    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "applied");
-    assert.equal(jobs.getJob(queued.job.id)?.status, "succeeded");
-    // 완료 이력이 1건 기록된다.
-    assert.equal((dbMod.db().prepare("SELECT completed_count FROM content_refresh_history").get() as { completed_count: number }).completed_count, 1);
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "uncertain");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.applied_at, null);
+    assert.equal(jobs.getJob(queued.job.id)?.status, "failed");
+    assert.equal(dbMod.db().prepare("SELECT completed_count FROM content_refresh_history").get(), undefined);
+    assert.throws(() => rewriteJobs.retryRewriteJob(queued.job.id), /확인/);
+    rewriteJobs.enqueueRewriteSuggest(taskId, null);
+    await worker.runWorkerOnce({
+      owner: "regenerate-test",
+      handlers: { "rewrite.suggest": rewriteWorker.createRewriteSuggestHandler(dependencies()) },
+    });
+    assert.deepEqual(dbMod.db().prepare("SELECT suggestion_revision FROM content_refresh_tasks WHERE id = ?").get(taskId),
+      { suggestion_revision: 2 });
+    assert.throws(() => rewriteJobs.enqueueRewriteApply(taskId), /수동 확인/);
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "uncertain");
+  });
+
+  it("quarantines a resumed submitting attempt without clicking or claiming success", async () => {
+    const queued = rewriteJobs.enqueueRewriteApply(insertTask(true));
+    dbMod.db().prepare("UPDATE rewrite_apply_attempts SET state = 'submitting', submission_token = 'old-fence' WHERE id = ?")
+      .run(queued.attempt.id);
+    const handler = rewriteWorker.createRewriteApplyHandler(dependencies({
+      edit: async () => { throw new Error("must not click"); },
+    }));
+    await worker.runWorkerOnce({ owner: "test", handlers: { "rewrite.apply": handler } });
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "uncertain");
+    assert.equal(jobs.getJob(queued.job.id)?.status, "failed");
+    assert.equal(dbMod.db().prepare("SELECT completed_count FROM content_refresh_history").get(), undefined);
   });
 
   it("resumes measurements and records per-row errors", async () => {

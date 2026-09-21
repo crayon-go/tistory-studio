@@ -10,6 +10,8 @@ import {
 } from "@/lib/thumbnail-storage";
 import {
   generateOneSlot,
+  isThumbnailSlotAvailable,
+  UNAVAILABLE_THUMBNAIL_MESSAGE,
   type GeneratedThumbnailCandidate,
 } from "@/lib/thumbnails";
 import {
@@ -19,10 +21,11 @@ import {
   type SlotState,
   type ThumbnailCandidate,
 } from "@/lib/thumbnails-types";
+import { normalizeThumbnailSlots } from "@/lib/thumbnail-cache";
 
 const SLOT_KEYS = new Set<string>(SLOT_DEFAULTS.map((slot) => slot.key));
 
-// gpt-image-2 실패 시 gpt-image-1.5로 순차 폴백 → 최악 12분.
+// gpt-image-2.5 실패 시 gpt-image-1.5로 순차 폴백 → 최악 12분.
 export const maxDuration = 780;
 
 export async function GET(
@@ -88,6 +91,9 @@ export async function POST(
   if (!draft) {
     return NextResponse.json({ error: "draft not found" }, { status: 404 });
   }
+  if (!isThumbnailSlotAvailable(draft.body_md ?? "", slotKey)) {
+    return NextResponse.json({ error: UNAVAILABLE_THUMBNAIL_MESSAGE }, { status: 400 });
+  }
 
   const result = await generateOneSlot(
     slotKey,
@@ -96,7 +102,9 @@ export async function POST(
       keyword: draft.keyword,
       category: draft.topic_category,
       bodyFull: draft.body_md ?? "",
-      evidence: parseEvidenceBundle(draft.evidence_bundle)?.entries.map((entry) => entry.fact) ?? [],
+      evidence: parseEvidenceBundle(draft.evidence_bundle)?.entries
+        .filter((entry) => entry.type === "OFFICIAL_SOURCE" && entry.sourceUrl)
+        .map((entry) => `${entry.source}: ${entry.fact}`) ?? [],
     },
     req.signal
   );
@@ -113,13 +121,10 @@ export async function POST(
   const existing: CachedPayload = cacheRow
     ? (JSON.parse(cacheRow.payload) as CachedPayload)
     : {
-        slots: SLOT_DEFAULTS.map((s) => ({
-          key: s.key,
-          modelTag: s.modelTag,
-          status: "pending" as const,
-        })),
+        slots: [],
         generatedAt: new Date().toISOString(),
       };
+  existing.slots = normalizeThumbnailSlots(existing.slots);
 
   const idx = existing.slots.findIndex((s) => s.key === slotKey);
   const updatedSlot: SlotState = {

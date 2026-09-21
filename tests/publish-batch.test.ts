@@ -38,7 +38,7 @@ describe("publish batch planning and enqueue", () => {
     assert.equal(plan.schedule[0].upload.category, "AI");
     assert.match(plan.schedule[0].upload.html, /테스트 키워드/);
     assert.match(plan.schedule[0].upload.thumbnailHash, /^[a-f0-9]{64}$/);
-    assert.match(plan.schedule[0].upload.imageAlt, /대표 이미지/);
+    assert.match(plan.schedule[0].upload.imageAlt, /대표 개념 삽화/);
     const cache = dbMod.db().prepare("SELECT payload FROM draft_thumbnails WHERE draft_id = ?")
       .get(draftId) as { payload: string };
     assert.equal(JSON.parse(cache.payload).slots[0].candidate.validation.passed, true);
@@ -191,7 +191,7 @@ describe("publish batch planning and enqueue", () => {
     assert.equal(plan.total, 0);
     assert.equal(
       (dbMod.db().prepare("SELECT status FROM publish_job_items WHERE job_id = ?").get(first.batch.id) as { status: string }).status,
-      "pending"
+      "uncertain"
     );
   });
 
@@ -224,6 +224,60 @@ describe("publish batch planning and enqueue", () => {
     assert.equal(plan.schedule[0].hardBlockingIssues, 0);
     const result = await batchMod.enqueuePublishBatch(new Date("2026-07-10T12:00:00+09:00"));
     assert.equal(result.inserted, true);
+  });
+
+  for (const status of ["failed", "cancelled", "succeeded"]) {
+    it(`recovers a ${status} job's draft submission as uncertain, not retryable`, async () => {
+      dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+      const { draftId } = insertReadyDraft();
+      await writeValidThumbnail(tmpDir, draftId);
+      const { batch } = await batchMod.enqueuePublishBatch();
+      const conn = dbMod.db();
+      conn.prepare("UPDATE publish_job_items SET status = 'submitting' WHERE job_id = ?").run(batch.id);
+      conn.prepare("UPDATE jobs SET status = ? WHERE id = ?").run(status, batch.id);
+      const recovered = batchMod.getActivePublishBatch();
+      assert.equal(recovered?.id, batch.id);
+      assert.equal(recovered?.items[0].status, "uncertain");
+      assert.equal(recovered?.items[0].postId, null);
+      assert.equal((await batchMod.buildPublishPlan()).total, 0);
+    });
+  }
+
+  it("counts a post and its submission fence only once in daily schedule capacity", async () => {
+    const conn = dbMod.db();
+    const now = new Date(2026, 6, 10, 12);
+    const scheduledAt = new Date(2026, 6, 11, 8).toISOString();
+    dbMod.setSetting(dbMod.DAILY_PUBLISH_COUNT_KEY, "2");
+    const first = insertReadyDraft();
+    await writeValidThumbnail(tmpDir, first.draftId);
+    const { batch } = await batchMod.enqueuePublishBatch(now);
+    const post = conn.prepare("INSERT INTO posts (draft_id, scheduled_at, published_at) VALUES (?, ?, NULL)")
+      .run(first.draftId, scheduledAt);
+    conn.prepare("UPDATE publish_job_items SET status = 'uncertain', post_id = ?, scheduled_at = ? WHERE job_id = ?")
+      .run(post.lastInsertRowid, scheduledAt, batch.id);
+    conn.prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(batch.id);
+    const next = insertReadyDraft();
+    await writeValidThumbnail(tmpDir, next.draftId);
+    const plan = await batchMod.buildPublishPlan(now);
+    assert.equal(plan.total, 1);
+    assert.equal(plan.schedule[0].draftId, next.draftId);
+    assert.equal(plan.schedule[0].dayOffset, 0);
+    assert.equal(plan.schedule[0].slot, 1);
+  });
+
+  it("reserves draft-box capacity for unknown draft submissions", async () => {
+    dbMod.setSetting(dbMod.PUBLISH_MODE_KEY, "draft");
+    const first = insertReadyDraft();
+    await writeValidThumbnail(tmpDir, first.draftId);
+    const { batch } = await batchMod.enqueuePublishBatch();
+    dbMod.db().prepare("UPDATE publish_job_items SET status = 'submitting' WHERE job_id = ?").run(batch.id);
+    dbMod.db().prepare("UPDATE jobs SET status = 'failed' WHERE id = ?").run(batch.id);
+    const next = insertReadyDraft();
+    await writeValidThumbnail(tmpDir, next.draftId);
+    const plan = await batchMod.buildPublishPlan();
+    assert.equal(plan.dailyLimitRemaining, batchMod.TISTORY_DRAFT_BOX_LIMIT - 1);
+    assert.equal(plan.total, 1);
+    assert.equal(plan.schedule[0].draftId, next.draftId);
   });
 });
 

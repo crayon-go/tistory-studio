@@ -41,6 +41,10 @@ export async function ensureTistorySession(opts: EnsureSessionOptions = {}): Pro
       lastVerifiedOkMs = nowMs;
       return { ok: true, reloggedIn: false, message: "세션 유효" };
     }
+    lastVerifiedOkMs = 0;
+    if (check.reason === "unknown") {
+      return { ok: false, reloggedIn: false, message: `Session verification is inconclusive; automatic login skipped: ${check.detail}` };
+    }
     step(`세션 만료 감지: ${check.detail}`);
   } else {
     step("티스토리 세션 없음");

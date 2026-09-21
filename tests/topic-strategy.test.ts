@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import {
   buildTopicOpportunities,
@@ -186,6 +189,62 @@ describe("topic-strategy", () => {
 
     assert.ok(weighted.score > 60);
     assert.ok(weighted.signals.includes("search-ad"));
+  });
+
+  it("prefers compacted exact matches and preserves original keyword mapping", () => {
+    const opportunities = [{ seed: "Claude API 가격", type: "comparison_money" as const, score: 60, reason: "base", signals: [] }];
+    const signals = [
+      { keyword: "Claude API", monthlySearches: 9000, competition: "중간", bid: 2500 },
+      { keyword: "claudeAPI가격", monthlySearches: 1500, competition: "중간", bid: 1200 },
+    ];
+    const original = structuredClone({ opportunities, signals });
+    const [weighted] = applySearchAdSignals(opportunities, signals);
+    assert.equal(weighted.score, 71);
+    assert.equal(weighted.seed, "Claude API 가격");
+    assert.deepEqual({ opportunities, signals }, original);
+  });
+
+  it("keeps C++, C# and dotted product names distinct in Search Ad matching", () => {
+    for (const [seed, other] of [["C++ 가격", "C# 가격"], ["C# 가격", "C++가격"], ["Node.js 가격", "Nodejs 가격"]]) {
+      const opportunity = { seed, type: "comparison_money" as const, score: 60, reason: "base", signals: [] };
+      assert.equal(applySearchAdSignals([opportunity], [{ keyword: other, monthlySearches: 1500, competition: null, bid: 1200 }])[0].score, 60);
+      assert.equal(applySearchAdSignals([opportunity], [{ keyword: seed.replace(/\s/g, ""), monthlySearches: 1500, competition: null, bid: 1200 }])[0].score, 71);
+    }
+  });
+
+  it("applies an actual compacted keywordstool response using mocked fetch and a temporary cache", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-topic-search-ad-"));
+    const previous = { ...process.env };
+    process.env.TISTORY_DATA_DIR = dir;
+    process.env.NAVER_SEARCH_AD_API_KEY = "test-key";
+    process.env.NAVER_SEARCH_AD_SECRET_KEY = "test-secret";
+    process.env.NAVER_SEARCH_AD_CUSTOMER_ID = "test-customer";
+    const fetchMock = t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, "https://api.searchad.naver.com");
+      assert.equal(url.searchParams.get("hintKeywords"), "ClaudeAPI가격");
+      return Response.json({ keywordList: [{ relKeyword: "ClaudeAPI가격", monthlyPcQcCnt: 500, monthlyMobileQcCnt: 1000, compIdx: "중간", bidAmt: "1200" }] });
+    });
+    const dbMod = await import("../src/lib/db");
+    try {
+      assert.equal(dbMod.dataDir(), dir);
+      const { fetchNaverSearchAdKeywords } = await import("../src/lib/naver-search-ad");
+      const keywords = ["Claude API 가격"];
+      const response = await fetchNaverSearchAdKeywords(keywords, { force: true });
+      assert.equal(fetchMock.mock.callCount(), 1);
+      assert.equal(response.items[0].keyword, "ClaudeAPI가격");
+      const [weighted] = applySearchAdSignals([{ seed: keywords[0], type: "comparison_money", score: 60, reason: "base", signals: [] }], response.items);
+      assert.equal(weighted.score, 71);
+      assert.equal(weighted.seed, keywords[0]);
+      assert.deepEqual(keywords, ["Claude API 가격"]);
+    } finally {
+      dbMod.closeDb();
+      for (const key of ["TISTORY_DATA_DIR", "NAVER_SEARCH_AD_API_KEY", "NAVER_SEARCH_AD_SECRET_KEY", "NAVER_SEARCH_AD_CUSTOMER_ID"]) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("boosts topics seen across multiple source families", () => {

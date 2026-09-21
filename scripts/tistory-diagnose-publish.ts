@@ -1,6 +1,7 @@
 // 예약 발행 '레이어가 안 닫힘' 문제 진단 — 실제 발행 플랜의 첫 항목을
 // 최종 발행 버튼 '클릭 직전'까지 재현하고, 발행 레이어 DOM을 상세 덤프한다.
-// ⚠️ 최종 발행 버튼은 누르지 않는다 → 실제 예약이 걸리지 않는다.
+// 최종 클릭은 trial 검사만 수행한다. 브라우저의 쓰기 요청도 차단한다.
+// 로컬 진단 스크린샷은 저장하지만 티스토리 글을 저장/발행하지 않는다.
 //   npx tsx scripts/tistory-diagnose-publish.ts
 //
 // TISTORY_HEADFUL=1 로 실행하면 브라우저가 보인다 (기본 headful).
@@ -76,6 +77,13 @@ async function main() {
 
   const browser = await chromium.launch({ headless: false, slowMo: 400 });
   const context = await browser.newContext({ storageState: SESSION_PATH, permissions: ["clipboard-read", "clipboard-write"] });
+  await context.route("**/*", (route) => {
+    if (!["GET", "HEAD", "OPTIONS"].includes(route.request().method())) {
+      console.log(`[진단 쓰기 차단] ${route.request().method()} ${new URL(route.request().url()).pathname}`);
+      return route.abort("blockedbyclient");
+    }
+    return route.continue();
+  });
   const page = await context.newPage();
   page.on("dialog", (d) => { console.log("  [dialog]", d.type(), d.message().slice(0, 80)); d.accept().catch(() => {}); });
 
@@ -158,51 +166,12 @@ async function main() {
   const btnText = await finalBtn.textContent().catch(() => "?");
   console.log(`\n#publish-btn → visible:${visible} enabled:${enabled} text:"${(btnText || "").trim()}"`);
 
-  // ── 실제 발행 클릭 (프로덕션과 동일: trial → real click) ──
-  console.log("\n⚡ 실제 발행 클릭 실행 (예약 걸리면 이후 삭제)...");
+  console.log("\n최종 버튼 클릭 가능 여부만 검사합니다. 저장/발행은 하지 않습니다.");
   await finalBtn.click({ trial: true, timeout: 4000 }).catch((e) => console.log("  trial 실패:", e.message));
-  await finalBtn.click({ timeout: 8000 }).catch((e) => console.log("  real click 실패:", e.message));
-
-  // 클릭 직후 초 단위 관찰 (프로덕션은 2.5초만 기다림 → 여기선 10초까지 추적)
-  console.log("\n─── 클릭 후 초 단위 관찰 ───");
-  for (let s = 1; s <= 10; s++) {
-    await page.waitForTimeout(1000);
-    const snapshot = await page.evaluate(`(() => {
-      var layer = document.querySelector('.editor_layer');
-      var visible = false;
-      if (layer) { var st=getComputedStyle(layer); visible = st.display!=='none' && st.visibility!=='hidden'; }
-      var popups = [];
-      var pop = document.querySelectorAll('.layer_popup, .pop_layer, [class*=confirm], [class*=alert], [role=dialog], .mce-window');
-      for (var i=0;i<pop.length;i++){ var t=(pop[i].textContent||'').replace(/\\s+/g,' ').trim(); if(t && t.length<80) popups.push(t); }
-      return { url: location.href, layerVisible: visible, inNewpost: /\\/manage\\/newpost/.test(location.href), popups: popups.slice(0,3) };
-    })()`) as { url: string; layerVisible: boolean; inNewpost: boolean; popups: string[] };
-    console.log(`  ${s}s: layer=${snapshot.layerVisible} newpost=${snapshot.inNewpost} url=${snapshot.url.replace(BLOG_URL, "")}${snapshot.popups.length ? " popups=" + JSON.stringify(snapshot.popups) : ""}`);
-    if (!snapshot.inNewpost) { console.log("  ✅ 에디터를 벗어남 = 발행 성공 신호"); break; }
-  }
-
-  const shot = path.join(DATA_DIR, "diagnose-after-click.png");
+  await dumpLayer(page, "최종 클릭 전");
+  const shot = path.join(DATA_DIR, "diagnose-before-submit.png");
   await page.screenshot({ path: shot, fullPage: true });
   console.log(`\n스크린샷: ${shot}`);
-
-  // ── 예약이 실제로 걸렸는지 확인 ──
-  console.log("\n예약글 목록에서 방금 글 확인...");
-  await page.goto(`${BLOG_URL}/manage/posts/`, { waitUntil: "domcontentloaded" });
-  await page.waitForTimeout(3000);
-  const marker = "[진단]";
-  const found = await page.evaluate(`(() => {
-    var rows = document.querySelectorAll('tr, li, .list_post li');
-    for (var i=0;i<rows.length;i++){ var t=(rows[i].textContent||''); if(t.indexOf(${JSON.stringify(marker)})>=0) return t.replace(/\\s+/g,' ').trim().slice(0,120); }
-    return null;
-  })()`) as string | null;
-  if (found) {
-    console.log("  ⚠️ 예약글 발견:", found);
-    console.log("  → [진단] 접두사 글입니다. 관리자에서 직접 삭제하세요.");
-  } else {
-    console.log("  ✅ '[진단]' 예약글이 목록에 없음 → 발행이 실제로 안 걸렸음 (레이어 미종료가 진짜 실패였음)");
-  }
-
-  console.log("\n브라우저 유지 — 확인 후 Ctrl+C. 120초 후 자동 종료.");
-  await page.waitForTimeout(120000);
   await browser.close();
 }
 main().catch((e) => { console.error("진단 실패:", e); process.exit(1); });

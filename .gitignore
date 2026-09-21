@@ -55,9 +55,12 @@ next-env.d.ts
 /AGENTS.md
 
 # project data
-/data/*.db
-/data/*.db-journal
+/data/**/*.db
+/data/**/*.db-journal
 /data/profile-candidates/
 /.playwright-session/
-/data/*.db-wal
-/data/*.db-shm
+/data/**/*.db-wal
+/data/**/*.db-shm
+tistory-session.json
+tistory-credential.enc
+tistory-credential.key

@@ -70,6 +70,20 @@ describe("tistory session verification", () => {
     assert.match(result.detail, /fetch failed/);
   });
 
+  it("does not attempt automatic login when the session check is inconclusive", async () => {
+    writeSession([{ name: "TSSESSION", value: "abc", domain: ".tistory.com" }]);
+    const fetchMock = mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+    const gate = await import("../src/lib/ensure-tistory-session");
+    gate.resetSessionVerifyCache();
+    const steps: string[] = [];
+    const result = await gate.ensureTistorySession({ force: true, onStep: (step) => steps.push(step) });
+    assert.equal(result.ok, false);
+    assert.equal(result.reloggedIn, false);
+    assert.match(result.message, /inconclusive; automatic login skipped/);
+    assert.equal(fetchMock.mock.callCount(), 1);
+    assert.equal(steps.length, 1);
+  });
+
   it("does not call an unexpected status 'expired'", async () => {
     writeSession([{ name: "TSSESSION", value: "abc", domain: ".tistory.com" }]);
     mock.method(globalThis, "fetch", async () => new Response("busy", { status: 503 }));

@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { publishPlanChecks, publishPlanIssues, buildPublishHtml } from "../src/lib/publish-plan";
+import { publishPlanChecks, publishPlanIssues, publishHardBlocks, buildPublishHtml } from "../src/lib/publish-plan";
 
 describe("publish-plan", () => {
+  it("blocks empty content but not short content or editorial scores", () => {
+    const base = { title: "제목", body_md: "짧지만 실제 본문입니다.", tags: null, meta_description: "검색 설명만으로 본문을 대신할 수 없습니다.", keyword: null, selected_thumbnail_key: "main", tistory_category: "AI", quality_state: "REJECTED" };
+    assert.deepEqual(publishHardBlocks(publishPlanChecks(base)), []);
+    const missing = publishHardBlocks(publishPlanChecks({ ...base, title: " \n", body_md: "\t" }));
+    assert.deepEqual(missing.map((check) => check.area), ["title", "body"]);
+    assert.ok(publishHardBlocks(publishPlanChecks({ ...base, body_md: null })).some((check) => check.area === "body"));
+  });
   it("reports missing thumbnail and category", () => {
     const issues = publishPlanIssues({
       title: "Claude Code 시작 가이드",
@@ -57,10 +64,24 @@ describe("publish-plan", () => {
       assert.equal((dup.match(/ChatGPT 로그인 오류는/g) ?? []).length, 1);
     });
 
-    it("strips the leading summary blockquote like the publish path", () => {
+    it("preserves the leading summary in the publish path", () => {
       const html = buildPublishHtml("> 선두 요약 인용문\n\n본문입니다.", null);
-      assert.equal(html.includes("선두 요약 인용문"), false);
+      assert.equal(html.includes("선두 요약 인용문"), true);
       assert.match(html, /본문입니다\./);
+    });
+
+    it("keeps raw HTML and fence language attributes inert", () => {
+      const html = buildPublishHtml('<img src=x onerror="alert(1)">\n\n```js" onmouseover="alert(1)\n<script>bad</script>\n```', null);
+      assert.doesNotMatch(html, /<img|<script| onmouseover=/);
+      assert.match(html, /&lt;img/);
+      assert.match(html, /&lt;script&gt;/);
+    });
+
+    it("does not turn headings in tilde or long fences into content/ad targets", () => {
+      const html = buildPublishHtml("## One\nBody.\n~~~md\n## Fake\n~~~\n````md\n```\n## Also fake\n````\n## Two\nBody.", null);
+      assert.equal((html.match(/<h3 /g) ?? []).length, 2);
+      assert.match(html, /## Fake/);
+      assert.match(html, /## Also fake/);
     });
   });
 });

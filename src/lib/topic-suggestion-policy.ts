@@ -32,10 +32,30 @@ export interface TopicSuggestionContract extends TopicIdentity {
   cannibalizationWarning?: string | null;
 }
 
+export interface TopicSuggestionCategoryShortfall {
+  category: string;
+  target: number;
+  selected: number;
+  candidates: number;
+}
+
 export interface TopicSuggestionRepairResult {
   items: TopicSuggestionContract[];
+  /** 검증·다양성 캡·여유분 초과로 최종 선택되지 않은 후보 수 */
   rejected: number;
+  /** 그중 중복 때문에 버려진 수 */
+  duplicates: number;
+  /** 목표 대비 부족분 (0이면 목표를 채웠다) */
+  shortfall: number;
+  shortfallByCategory: TopicSuggestionCategoryShortfall[];
+  /** 부족을 설명하는 탈락 원인 요약 (여유분 초과는 제외) */
+  rejectionBreakdown: string;
 }
+
+// 배치를 살릴 최소선. 예전에는 "정확히 N개"를 요구해서 39개 중 38개가 통과해도
+// 전체를 버렸다 — 통과한 38개와 생성 비용까지 같이 날아갔다. 지금은 이 비율만
+// 넘기면 받고 부족분을 보고하며, 미달일 때만 예외로 올려 원인을 보여준다.
+const MIN_FILL_RATIO = 0.6;
 
 const CATEGORY_WEIGHTS: Record<(typeof CATEGORY_OPTIONS)[number], number> = {
   "AI & LLM/Claude · Anthropic": 13,
@@ -54,7 +74,7 @@ const CATEGORY_WEIGHTS: Record<(typeof CATEGORY_OPTIONS)[number], number> = {
 };
 
 const YMYL_PATTERNS = [
-  /(?:건강검진|혈압|혈당|콜레스테롤|간수치|증상|질환|약|복용).*(?:해석|진단|치료|처방|추천)/i,
+  /(?:건강검진|혈압|혈당|콜레스테롤|간수치|증상|질환|의약품|약물|(?<![가-힣])약(?=\s|[을은이의]|$)|복용).*(?:해석|진단|치료|처방|추천)/i,
   /(?:진단|치료|처방).*(?:AI|챗봇|프롬프트)/i,
   /(?:절세|세금\s*(?:계산|상담)|종합부동산세|양도소득세|상속세).*(?:시뮬레이션|추천|방법|상담)/i,
   /(?:법률|소송|계약서).*(?:조언|상담|대응|작성|판단)/i,
@@ -109,7 +129,6 @@ const REJECTION_LABELS: Record<string, string> = {
   unsupported_promise_or_clickbait: "과장/미검증 표현",
   title_length: "제목 길이 위반(18~55자)",
   duplicate_vs_existing: "기존 글과 중복",
-  category_target_full: "카테고리 목표 소진",
   novel_cap: "novel 비중 초과(20%)",
   dash_cap: "대시(—) 제목 비중 초과(35%)",
   numeric_hook_cap: "숫자 훅 비중 초과(20%)",
@@ -178,20 +197,26 @@ export function repairTopicSuggestions(input: {
   const now = input.now ?? new Date();
   const expectedTotal = [...input.categoryTargets.values()].reduce((sum, count) => sum + count, 0);
   const knownIds = new Set(input.opportunities.map(opportunityId));
-  const rejectionCounts = new Map<string, number>();
-  const countRejection = (reason: string) => rejectionCounts.set(reason, (rejectionCounts.get(reason) ?? 0) + 1);
+  // 탈락 원인은 카테고리와 함께 기록한다 — 목표를 채운 카테고리의 탈락은 부족 원인이
+  // 아니기 때문이다. (예전에는 전부 합산해 "novel 비중 초과 20건"처럼 부족과 무관한
+  // 원인이 메시지를 채웠다.)
+  const dropped: { reason: string; category: string }[] = [];
+  // 선택 단계 탈락은 후보별로 기록한다 — 1차에서 캡에 걸린 후보가 2차에서 되살아나므로,
+  // 끝까지 안 쓰인 후보만 원인으로 남겨야 한다.
+  const skipReasons = new Map<number, { reason: string; category: string }>();
+  const countDropped = (reason: string, category: string) => dropped.push({ reason, category });
 
   const valid = input.suggestions
     // 꼬리말("…총정리")은 검증 전에 떼어낸다 — 떼고 나서 길이·중복을 판정해야 한다.
     .map((suggestion, index) => ({ suggestion: trimFillerTail(suggestion), index }))
     .filter(({ suggestion }) => {
       const reason = validateSuggestion(suggestion, knownIds, input.categoryTargets, now);
-      if (reason) countRejection(reason);
+      if (reason) countDropped(reason, suggestion.category);
       return !reason;
     })
     .filter(({ suggestion }) => {
       const duplicate = isHardDuplicate(suggestion, input.existing);
-      if (duplicate) countRejection("duplicate_vs_existing");
+      if (duplicate) countDropped("duplicate_vs_existing", suggestion.category);
       return !duplicate;
     })
     .sort((a, b) => titlePreference(a.suggestion.title) - titlePreference(b.suggestion.title) || a.index - b.index);
@@ -220,13 +245,11 @@ export function repairTopicSuggestions(input: {
   for (const [category, target] of input.categoryTargets) {
     const candidates = valid.filter(({ suggestion }) => suggestion.category === category);
     for (const { suggestion: original, index } of candidates) {
-      if (selected.filter((item) => item.category === category).length >= target) {
-        countRejection("category_target_full");
-        continue;
-      }
+      // 목표를 채우면 남은 후보는 "여유분"이다 — 부족 원인이 아니므로 세지 않는다.
+      if (selected.filter((item) => item.category === category).length >= target) break;
       const novel = original.opportunityId === "novel";
       if (novel && novelCount >= maxNovel) {
-        countRejection("novel_cap");
+        skipReasons.set(index, { reason: "novel_cap", category });
         continue;
       }
 
@@ -253,24 +276,24 @@ export function repairTopicSuggestions(input: {
 
       const numericHook = extractNumericHook(suggestion.title);
       if (form === "dash" && dashCount >= maxDash) {
-        countRejection("dash_cap");
+        skipReasons.set(index, { reason: "dash_cap", category });
         continue;
       }
       if ((formCounts.get(form) ?? 0) >= maxPerForm) {
-        countRejection("title_form_cap");
+        skipReasons.set(index, { reason: "title_form_cap", category });
         continue;
       }
       if (numericHook && (numericCounts.get(numericHook) ?? 0) >= maxNumericHook) {
-        countRejection("numeric_hook_cap");
+        skipReasons.set(index, { reason: "numeric_hook_cap", category });
         continue;
       }
       const identity = semanticTopicIdentity(suggestion);
       if (identity.entity && (entityCounts.get(identity.entity) ?? 0) >= maxPerEntity) {
-        countRejection("entity_cap");
+        skipReasons.set(index, { reason: "entity_cap", category });
         continue;
       }
       if (isHardDuplicate(suggestion, [...input.existing, ...selected])) {
-        countRejection("duplicate_vs_selected");
+        skipReasons.set(index, { reason: "duplicate_vs_selected", category });
         continue;
       }
 
@@ -311,11 +334,12 @@ export function repairTopicSuggestions(input: {
           suggestion = { ...suggestion, title: rewritten };
         }
       }
-      formCounts.set(titleForm(suggestion.title), (formCounts.get(titleForm(suggestion.title)) ?? 0) + 1);
+      // 중복으로 버릴 후보가 형태 집계를 부풀리지 않도록 채택 후에 센다.
       if (isHardDuplicate(suggestion, [...input.existing, ...selected])) {
-        countRejection("duplicate_vs_selected");
+        skipReasons.set(index, { reason: "duplicate_vs_selected", category });
         continue;
       }
+      formCounts.set(titleForm(suggestion.title), (formCounts.get(titleForm(suggestion.title)) ?? 0) + 1);
 
       const similarity = strongestSimilarity(suggestion, input.existing);
       selected.push({
@@ -324,20 +348,63 @@ export function repairTopicSuggestions(input: {
         cannibalizationWarning: similarity?.warning ?? null,
       });
       usedIndices.add(index);
+      skipReasons.delete(index);
     }
   }
 
-  if (selected.length !== expectedTotal) {
-    const breakdown = [...rejectionCounts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([reason, count]) => `${REJECTION_LABELS[reason] ?? reason} ${count}건`)
+  // 부족분 회계 — 어느 카테고리가 몇 개 모자랐고 후보는 몇 개였는지 그대로 보고한다.
+  const shortfallByCategory: TopicSuggestionCategoryShortfall[] = [];
+  for (const [category, target] of input.categoryTargets) {
+    const count = selected.filter((item) => item.category === category).length;
+    if (count >= target) continue;
+    shortfallByCategory.push({
+      category,
+      target,
+      selected: count,
+      candidates: valid.filter(({ suggestion }) => suggestion.category === category).length,
+    });
+  }
+  const shortfall = expectedTotal - selected.length;
+
+  // 부족한 카테고리에서, 끝까지 안 쓰인 후보의 탈락 원인만 합산한다. 목표를 채운
+  // 카테고리의 탈락은 "여유분"이므로 원인에 넣으면 오해를 만든다.
+  const shortCategories = new Set(shortfallByCategory.map((row) => row.category));
+  const rejectionCounts = new Map<string, number>();
+  for (const entry of [...dropped, ...skipReasons.values()]) {
+    // 목표에 없는 카테고리로 온 후보는 어느 카테고리를 비웠는지 알 수 없으니,
+    // 부족이 있을 때는 원인으로 함께 보고한다.
+    const relevant = shortCategories.has(entry.category)
+      || (shortfall > 0 && !input.categoryTargets.has(entry.category));
+    if (!relevant) continue;
+    rejectionCounts.set(entry.reason, (rejectionCounts.get(entry.reason) ?? 0) + 1);
+  }
+  const rejectionBreakdown = [...rejectionCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([reason, count]) => `${REJECTION_LABELS[reason] ?? reason} ${count}건`)
+    .join(", ");
+
+  // 부분 성공은 받는다 — 통과한 후보와 생성 비용을 같이 버리는 것이 더 나쁘다.
+  // 다만 절반 넘게 비면 데이터·프롬프트 쪽 문제이므로 원인과 함께 실패시킨다.
+  if (selected.length < Math.ceil(expectedTotal * MIN_FILL_RATIO)) {
+    const categories = shortfallByCategory
+      .map((row) => `${row.category} ${row.selected}/${row.target}(후보 ${row.candidates})`)
       .join(", ");
     throw new Error(
       `추천 계약 불충족: ${expectedTotal}개 필요, 안전·중복·다양성 검증 후 ${selected.length}개` +
-        (breakdown ? ` [탈락 원인: ${breakdown}]` : "")
+        (rejectionBreakdown ? ` [탈락 원인: ${rejectionBreakdown}]` : "") +
+        (categories ? ` [부족 카테고리: ${categories}]` : "")
     );
   }
-  return { items: selected, rejected: input.suggestions.length - selected.length };
+  return {
+    items: selected,
+    rejected: input.suggestions.length - selected.length,
+    duplicates: [...dropped, ...skipReasons.values()].filter((entry) =>
+      entry.reason === "duplicate_vs_existing" || entry.reason === "duplicate_vs_selected"
+    ).length,
+    shortfall,
+    shortfallByCategory,
+    rejectionBreakdown,
+  };
 }
 
 export function isTopicExpired(expiresAt: string | null | undefined, now = new Date()): boolean {

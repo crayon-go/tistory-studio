@@ -21,7 +21,7 @@ export function startSupervisor(options?: {
   specs?: StudioChildSpec[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
-  stdio?: "ignore" | "inherit";
+  stdio?: import("node:child_process").StdioOptions;
   timeoutMs?: number;
   installSignalHandlers?: boolean;
   production?: boolean;

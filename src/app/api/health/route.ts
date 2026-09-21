@@ -2,12 +2,12 @@ import { NextResponse } from "next/server";
 import { isAuthorized as gscIsAuthorized, oauthClient } from "@/lib/gsc";
 import { google } from "googleapis";
 import { anthropic, DRAFT_MODEL_ID } from "@/lib/anthropic";
-import { isIndexingConfigured } from "@/lib/indexing";
 import fs from "node:fs";
 import path from "node:path";
 import { dataDir } from "@/lib/db";
 import { userAgentTag } from "@/lib/brand";
 import { verifyTistorySession } from "@/lib/tistory-session";
+import { PRIMARY_IMAGE_MODEL } from "@/lib/thumbnails-types";
 
 export const maxDuration = 30;
 
@@ -79,6 +79,17 @@ async function checkBedrock(): Promise<ServiceHealth> {
     };
   }
   const err = result.err.toLowerCase();
+  // 조직 SCP explicit deny — 키는 유효하지만 이 모델 ID 호출이 정책에서 막힌 경우.
+  // "API 키 확인"으로 안내하면 사용자가 헛수고한다(2026-09-19 실측). 모델 ID 교체가 답.
+  if (err.includes("service control policy") || err.includes("not authorized to perform")) {
+    return {
+      id: "bedrock",
+      label: "AWS Bedrock (API 키)",
+      status: "down",
+      detail: `모델 호출이 조직 정책(SCP)에서 차단됨 — BEDROCK_MODEL_ID를 애플리케이션 추론 프로파일 ARN으로 교체 (현재: ${DRAFT_MODEL_ID.slice(0, 60)})`,
+      latencyMs: result.ms,
+    };
+  }
   if (
     err.includes("401") ||
     err.includes("403") ||
@@ -107,20 +118,11 @@ async function checkBedrock(): Promise<ServiceHealth> {
 }
 
 function checkIndexing(): ServiceHealth {
-  // 서비스 계정 키 존재 여부만 확인 (실제 API 호출은 발행 확정 시에만).
-  if (!isIndexingConfigured()) {
-    return {
-      id: "indexing",
-      label: "구글 색인 API",
-      status: "off",
-      detail: "미설정 — GOOGLE_INDEXING_KEY_FILE 지정 시 새 글 색인 자동 요청",
-    };
-  }
   return {
     id: "indexing",
-    label: "구글 색인 API",
-    status: "ok",
-    detail: "설정됨 — 발행 확정 시 색인 자동 요청",
+    label: "Google Indexing API",
+    status: "off",
+    detail: "사용 안 함 · 일반 블로그는 지원 대상이 아닙니다. 사이트맵·Search Console URL 검사로 확인하세요.",
   };
 }
 
@@ -247,8 +249,9 @@ async function checkGoogleTrends(): Promise<ServiceHealth> {
 async function checkAzureOpenAI(): Promise<ServiceHealth> {
   const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
   const key = process.env.AZURE_OPENAI_API_KEY;
-  const deployment = process.env.AZURE_OPENAI_DEPLOYMENT;
-  if (!endpoint || !key || !deployment) {
+  // 기본 생성 모델(gpt-image-2.5) 배포명을 확인한다. thumbnails.ts의 azureDeploymentFor("2.5")와 동일 규칙.
+  const deployment = process.env.AZURE_OPENAI_DEPLOYMENT_25 ?? PRIMARY_IMAGE_MODEL;
+  if (!endpoint || !key) {
     return {
       id: "azure-openai",
       label: "Azure OpenAI",

@@ -4,6 +4,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { closeDb, dataDir, db, dbPath, migrateDatabase } from "./db";
 import { readBackupSchedulerState, writeBackupSchedulerState } from "./runtime-status";
+import { runtimeJoin, runtimeResolve } from "./runtime-path";
 import type {
   BackupInfo,
   BackupKind,
@@ -21,15 +22,15 @@ const KIND_PREFIX: Record<BackupKind, string> = {
 
 export function backupDir(): string {
   return process.env.TISTORY_BACKUP_DIR
-    ? path.resolve(process.env.TISTORY_BACKUP_DIR)
-    : path.join(dataDir(), "backups");
+    ? runtimeResolve(process.env.TISTORY_BACKUP_DIR)
+    : runtimeJoin(dataDir(), "backups");
 }
 
 export async function createDbBackup(kind: BackupKind = "manual", now = new Date()): Promise<BackupInfo> {
   const directory = backupDir();
   fs.mkdirSync(directory, { recursive: true });
   const stamp = now.toISOString().replace(/[:.]/g, "-");
-  const filePath = path.join(directory, `${KIND_PREFIX[kind]}-${stamp}.db`);
+  const filePath = runtimeJoin(directory, `${KIND_PREFIX[kind]}-${stamp}.db`);
   await db().backup(filePath);
   return backupInfo(filePath);
 }
@@ -38,8 +39,8 @@ export async function verifyDbBackup(name: string): Promise<BackupVerification> 
   const startedAt = Date.now();
   const source = backupPathForName(name);
   if (!fs.existsSync(source)) throw new Error("백업 파일을 찾을 수 없습니다.");
-  const temporaryDir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-backup-verify-"));
-  const candidate = path.join(temporaryDir, "candidate.db");
+  const temporaryDir = fs.mkdtempSync(runtimeJoin(os.tmpdir(), "tistory-backup-verify-"));
+  const candidate = runtimeJoin(temporaryDir, "candidate.db");
   try {
     fs.copyFileSync(source, candidate);
     validateCandidate(candidate);
@@ -60,10 +61,39 @@ export async function restoreDbBackup(name: string): Promise<{ restored: BackupI
   if (!fs.existsSync(source)) throw new Error("백업 파일을 찾을 수 없습니다.");
   await verifyDbBackup(name);
 
-  const candidate = path.join(dataDir(), `.restore-${process.pid}-${Date.now()}.db`);
+  const candidate = runtimeJoin(dataDir(), `.restore-${process.pid}-${Date.now()}.db`);
   try {
     fs.copyFileSync(source, candidate);
     validateCandidate(candidate);
+    // Quarantine the copy before it becomes visible to any worker. A snapshot cannot
+    // establish whether its pending writes already happened after the backup.
+    const restoredDb = new Database(candidate);
+    try {
+      restoredDb.transaction(() => {
+        restoredDb.exec(`
+          UPDATE publish_job_items SET status = 'uncertain', resolution_outcome = NULL,
+            error = 'Restored snapshot: reconcile remote state before retrying',
+            cleared_at = NULL, updated_at = datetime('now')
+          WHERE status IN ('pending', 'running', 'submitting');
+          UPDATE rewrite_apply_attempts SET state = 'uncertain', resolution_outcome = NULL,
+            last_error = 'Restored snapshot: reconcile remote state before retrying',
+            updated_at = datetime('now')
+          WHERE state IN ('prepared', 'submitting');
+          UPDATE jobs SET status = 'failed',
+            error = 'Restored snapshot: external writes quarantined; reconcile remote state',
+            lease_owner = NULL, lease_token = NULL, lease_expires_at_ms = NULL,
+            heartbeat_at_ms = NULL, finished_at_ms = unixepoch('now') * 1000,
+            updated_at = datetime('now')
+          WHERE status IN ('pending', 'running')
+            AND (type IN ('publish.run', 'rewrite.apply') OR resource_key = 'tistory.write');
+          DELETE FROM job_resource_leases WHERE job_id IN (
+            SELECT id FROM jobs WHERE status = 'failed'
+          );
+        `);
+      }).immediate();
+    } finally {
+      restoredDb.close();
+    }
     const safetyBackup = await createDbBackup("pre-restore");
     closeDb();
     removeIfExists(`${dbPath()}-wal`);
@@ -91,7 +121,7 @@ export function listDbBackups(limit = 10): BackupInfo[] {
     return fs
       .readdirSync(directory)
       .filter((name) => BACKUP_NAME.test(name))
-      .map((name) => backupInfo(path.join(directory, name)))
+      .map((name) => backupInfo(runtimeJoin(directory, name)))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit);
   } catch {
@@ -278,8 +308,8 @@ function mostRecentBackupDue(now: Date): Date {
 function backupPathForName(name: string): string {
   if (!BACKUP_NAME.test(name)) throw new Error("잘못된 백업 파일명입니다.");
   const directory = backupDir();
-  const resolved = path.resolve(directory, name);
-  const root = path.resolve(directory) + path.sep;
+  const resolved = runtimeResolve(directory, name);
+  const root = runtimeResolve(directory) + path.sep;
   if (!resolved.startsWith(root)) throw new Error("잘못된 백업 경로입니다.");
   return resolved;
 }

@@ -25,7 +25,7 @@ export async function GET() {
                WHERE p.draft_id = d.id AND p.cancelled_at IS NULL) as scheduled_at,
               -- 티스토리에 실제로 남아 있는 글(발행됨 또는 취소되지 않은 예약글).
               -- has_post_history는 발행 시도만으로 세워지므로 삭제 가능 판정에 쓰지 않는다.
-              CASE WHEN EXISTS (
+              CASE WHEN d.tistory_draft_sequence IS NOT NULL OR EXISTS (
                      SELECT 1 FROM posts p
                       WHERE p.draft_id = d.id
                         AND (p.published_at IS NOT NULL OR p.cancelled_at IS NULL)
@@ -33,7 +33,11 @@ export async function GET() {
               CASE WHEN EXISTS (
                      SELECT 1 FROM publish_job_items pji
                       WHERE pji.topic_id = t.id
-                        AND pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+                        AND (pji.status IN ('pending', 'running', 'submitting', 'uncertain')
+                          OR (pji.mode = 'draft' AND pji.status = 'scheduled' AND pji.handoff_at IS NULL))
+                   ) OR EXISTS (
+                     SELECT 1 FROM rewrite_apply_attempts ra JOIN posts p ON p.tistory_url = ra.page
+                       WHERE p.draft_id = d.id AND ra.state IN ('prepared', 'submitting', 'uncertain')
                    ) THEN 1 ELSE 0 END as publish_in_flight
        FROM topics t
        LEFT JOIN drafts d ON d.topic_id = t.id

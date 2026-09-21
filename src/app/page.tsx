@@ -8,11 +8,7 @@ import { HealthIndicator } from "@/components/HealthIndicator";
 import { TistorySessionControl } from "@/components/TistorySessionControl";
 import { TopicCard } from "@/components/TopicCard";
 import { PublishBar } from "@/components/PublishBar";
-import {
-  StudioCommandCenter,
-  type DailyReport,
-  type StudioOpsSummary,
-} from "@/components/StudioCommandCenter";
+import { StudioCommandCenter } from "@/components/StudioCommandCenter";
 import type { TopicRow, CreatingState } from "@/lib/topic-types";
 import type { DraftJobView } from "@/lib/draft-jobs";
 import type { HealthResponse } from "@/lib/ops-types";
@@ -20,6 +16,7 @@ import type { TopicSuggestJobView } from "@/lib/topic-suggest-jobs";
 import {
   cancelTopicSuggestJob,
   enqueueTopicSuggest,
+  fetchJson,
   listDraftJobs,
   listTopicSuggestJobs,
   poll,
@@ -113,9 +110,26 @@ function loadNewIds(): Set<number> {
   }
 }
 
+// 목표를 다 못 채워도 추천은 성공으로 커밋된다 — 부족분은 감추지 말고 원인까지 보여준다.
+function describeSuggestionOutcome(result: TopicSuggestJobView["result"]): string {
+  if (!result) return "추천이 완료되었습니다.";
+  const base = `${result.added}개 추가, 중복 ${result.skipped_duplicates}개 제외`;
+  if (!result.shortfall) return base;
+  const categories = (result.shortfall_categories ?? [])
+    .map((row) => `${row.category.split("/").pop()} ${row.selected}/${row.target}`)
+    .join(", ");
+  return (
+    `${base} · 목표보다 ${result.shortfall}개 부족` +
+    (categories ? ` (${categories})` : "") +
+    (result.shortfall_reasons ? ` — ${result.shortfall_reasons}` : "")
+  );
+}
+
 export default function Home() {
   const [topics, setTopics] = useState<TopicRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const lifecycleRef = useRef<AbortController | null>(null);
   // 동시에 여러 토픽 생성 가능 — topicId → 진행 상태 Map.
   const [creatingMap, setCreatingMap] = useState<Map<number, CreatingState>>(
     new Map()
@@ -137,8 +151,6 @@ export default function Home() {
   // 검수(review) 다중 선택 — 일괄 발행대기 전환용
   const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set());
   const [bulkReadying, setBulkReadying] = useState(false);
-  const [ops, setOps] = useState<StudioOpsSummary | null>(null);
-  const [dailyReport, setDailyReport] = useState<DailyReport | null>(null);
   const suggestionActive = suggestJob?.status === "pending" || suggestJob?.status === "running";
   const suggesting = suggestionActive ? suggestJob.payload.category ?? "*" : null;
 
@@ -203,13 +215,19 @@ export default function Home() {
   }
 
   async function fetchTopics() {
-    const res = await fetch("/api/topics");
-    applyFetchedTopics((await res.json()) as TopicRow[]);
+    const signal = lifecycleRef.current?.signal;
+    if (signal?.aborted) return;
+    try {
+      const rows = await fetchJson<TopicRow[]>("/api/topics", { signal });
+      if (!signal?.aborted) applyFetchedTopics(rows);
+    } catch (error) {
+      if (!signal?.aborted) setPageError(`목록 조회 실패: ${String(error)}`);
+    }
   }
   const refreshTopicsRef = useRef(fetchTopics);
 
   function ensureDraftPolling() {
-    if (draftPollRef.current) return;
+    if (draftPollRef.current || lifecycleRef.current?.signal.aborted) return;
     const controller = new AbortController();
     draftPollRef.current = controller;
 
@@ -251,8 +269,8 @@ export default function Home() {
       },
       shouldContinue: () =>
         creatingMapRef.current.size > 0 || draftWaitersRef.current.size > 0,
-      onError: () => {
-        // Keep the last durable projection visible during transient failures.
+      onError: (error) => {
+        setPageError(`생성 상태 확인 실패 (재시도 중): ${String(error)}`);
       },
     }).finally(() => {
       if (draftPollRef.current !== controller) return;
@@ -267,6 +285,7 @@ export default function Home() {
   }
 
   function waitForDraftJob(jobId: number): Promise<DraftJobView> {
+    if (lifecycleRef.current?.signal.aborted) return Promise.reject(new DOMException("Page unmounted", "AbortError"));
     const existing = draftWaitersRef.current.get(jobId);
     if (existing) return existing.promise;
     let resolve!: (job: DraftJobView) => void;
@@ -283,8 +302,9 @@ export default function Home() {
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/topics")
-      .then((res) => res.json())
+    const controller = new AbortController();
+    lifecycleRef.current = controller;
+    fetchJson<TopicRow[]>("/api/topics", { signal: controller.signal })
       .then((rows: TopicRow[]) => {
         if (cancelled) return;
         setTopics(rows);
@@ -304,37 +324,15 @@ export default function Home() {
         }
         setLoading(false);
       })
-      .catch(() => {
-        if (!cancelled) setLoading(false);
+      .catch((error) => {
+        if (!cancelled) {
+          setLoading(false);
+          setPageError(`목록 조회 실패: ${String(error)}`);
+        }
       });
     return () => {
       cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/ops/daily-report")
-      .then((res) => res.json())
-      .then((data: DailyReport) => {
-        if (!cancelled) setDailyReport(data);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/ops/summary")
-      .then((res) => res.json())
-      .then((data: StudioOpsSummary) => {
-        if (!cancelled) setOps(data);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, []);
 
@@ -389,6 +387,7 @@ export default function Home() {
   }
 
   async function applySuggestJob(job: TopicSuggestJobView) {
+    if (lifecycleRef.current?.signal.aborted) return;
     updateSuggestJob(job);
     if (job.status === "pending" || job.status === "running") {
       saveSuggestJobId(job.id);
@@ -410,7 +409,7 @@ export default function Home() {
   }
 
   function ensureSuggestPolling(initialJobId?: number) {
-    if (suggestPollRef.current) return;
+    if (suggestPollRef.current || lifecycleRef.current?.signal.aborted) return;
     const controller = new AbortController();
     suggestPollRef.current = controller;
     void poll({
@@ -437,7 +436,7 @@ export default function Home() {
     });
   }
 
-  const hydrateSuggestJob = useEffectEvent(async () => {
+  const hydrateSuggestJob = useEffectEvent(async (signal: AbortSignal) => {
     let storedId: number | null = null;
     try {
       const raw = sessionStorage.getItem(SUGGEST_JOB_KEY);
@@ -447,20 +446,23 @@ export default function Home() {
       // ignore
     }
     try {
-      const { jobs } = await listTopicSuggestJobs(storedId ? [storedId] : []);
+      const { jobs } = await listTopicSuggestJobs(storedId ? [storedId] : [], signal);
+      if (signal.aborted) return;
       const job = jobs.find((item) => item.id === storedId) ?? jobs[0];
       if (!job) return;
       await applySuggestJob(job);
       if (job.status === "pending" || job.status === "running") ensureSuggestPolling(job.id);
     } catch (error) {
-      setSuggestError(error instanceof Error ? error.message : String(error));
+      if (!signal.aborted) setSuggestError(error instanceof Error ? error.message : String(error));
     }
   });
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void hydrateSuggestJob(), 0);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => void hydrateSuggestJob(controller.signal), 0);
     return () => {
       window.clearTimeout(timer);
+      controller.abort();
       suggestPollRef.current?.abort();
       suggestPollRef.current = null;
     };
@@ -723,7 +725,6 @@ export default function Home() {
   }
 
   const grouped = useMemo(() => groupBySection(topics), [topics]);
-  const plan = useMemo(() => buildPlan(topics), [topics]);
   // 현재 선택 가능한(queued) 후보 중 선택된 개수
   const selectedQueuedCount = topics.filter(
     (t) => selectedIds.has(t.id) && t.status === "queued"
@@ -759,7 +760,7 @@ export default function Home() {
               <Wand2
                 className={cn("h-3.5 w-3.5", suggesting === "*" && "animate-pulse")}
               />
-              {suggesting === "*" ? "추천 중..." : "전체 새로고침"}
+              {suggesting === "*" ? "추천 중..." : "새 주제 추천"}
             </button>
             <Link
               href="/analytics"
@@ -785,6 +786,7 @@ export default function Home() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-8 px-5 py-6 sm:px-6">
+        {pageError && <p role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">{pageError}</p>}
         {suggestError && (
           <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
             추천 실패: {suggestError}
@@ -803,7 +805,7 @@ export default function Home() {
                     ? "취소 요청을 처리하는 중입니다."
                     : suggestJob.progress?.message ?? "worker 실행 대기"
                   : suggestJob.status === "succeeded"
-                    ? `${suggestJob.result?.added ?? 0}개 추가, 중복 ${suggestJob.result?.skipped_duplicates ?? 0}개 제외`
+                    ? describeSuggestionOutcome(suggestJob.result)
                     : suggestJob.status === "cancelled"
                       ? "추천 작업이 취소되었습니다."
                       : suggestJob.error ?? "추천 작업이 실패했습니다."}
@@ -837,8 +839,8 @@ export default function Home() {
             )}
           </div>
         )}
-        <StudioCommandCenter plan={plan} ops={ops} report={dailyReport} />
-        <PublishBar readyCount={plan.readyCount} onDone={fetchTopics} />
+        <StudioCommandCenter topics={reviewTopics} />
+        <PublishBar readyCount={topics.filter((topic) => topic.status === "ready").length} onDone={fetchTopics} />
         {SECTIONS.map((sec) => {
           const groups = grouped[sec.key] ?? [];
           const itemCount = groups.reduce((sum, group) => sum + group.items.length, 0);
@@ -1005,7 +1007,7 @@ export default function Home() {
                                     suggesting === g.category && "animate-spin"
                                   )}
                                 />
-                                {suggesting === g.category ? "추천 중" : "추천"}
+                                {suggesting === g.category ? "추천 중" : "새 주제 추천"}
                               </button>
                             )}
                           </div>
@@ -1014,7 +1016,7 @@ export default function Home() {
                           <div className="grid grid-cols-1 gap-2 pl-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                             {g.items.length === 0 && sec.key === "candidates" ? (
                               <div className="rounded-lg border border-dashed border-zinc-300 px-3 py-4 text-xs text-zinc-400 dark:border-zinc-700 sm:col-span-2 lg:col-span-3 xl:col-span-4">
-                                이 카테고리 후보가 없습니다. 오른쪽 `추천` 버튼으로 이 카테고리만 새로고침하세요.
+                                이 카테고리 후보가 없습니다. 오른쪽 `새 주제 추천` 버튼으로 후보를 추가하세요.
                               </div>
                             ) : null}
                             {g.items.map((t) => (
@@ -1152,26 +1154,5 @@ function creatingStateFromJob(
     thumbsDone: progress?.thumbsDone ?? previous?.thumbsDone ?? 0,
     thumbsFailed: progress?.thumbsFailed ?? previous?.thumbsFailed ?? 0,
     thumbsTotal: progress?.thumbsTotal ?? previous?.thumbsTotal ?? 1,
-  };
-}
-
-function buildPlan(topics: TopicRow[]) {
-  const active = topics.filter(
-    (topic) =>
-      topic.status === "queued" ||
-      topic.status === "review" ||
-      topic.status === "thumbnailing"
-  );
-  const today = active
-    .map((topic) => ({ topic, score: topicPriority(topic) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 3);
-  return {
-    today,
-    reviewCount: topics.filter((topic) => topic.status === "review").length,
-    queuedCount: topics.filter((topic) => topic.status === "queued").length,
-    readyCount: topics.filter((topic) => topic.status === "ready").length,
-    scheduledCount: topics.filter((topic) => topic.status === "scheduled").length,
-    publishedCount: topics.filter((topic) => topic.status === "published").length,
   };
 }

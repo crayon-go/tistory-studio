@@ -22,6 +22,10 @@ export interface TopicSuggestResult {
   added: number;
   ids: number[];
   skipped_duplicates: number;
+  /** 목표 대비 부족분. 0이 아니어도 추가된 주제는 그대로 살린다. */
+  shortfall?: number;
+  shortfall_categories?: { category: string; target: number; selected: number; candidates: number }[];
+  shortfall_reasons?: string;
   sources: {
     trends_count: number;
     opportunities_count: number;

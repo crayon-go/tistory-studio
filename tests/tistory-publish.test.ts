@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { Page } from "playwright";
+import { buildPublishHtml } from "../src/lib/publish-plan";
 import {
   insertImageAfterSummary,
   insertImagesIntoBody,
@@ -9,6 +11,10 @@ import {
   withImageAlt,
   uploadBodyImage,
   TistoryPublishError,
+  associateBodyImageAlts,
+  submitDraftSave,
+  submitScheduledPost,
+  type UploadParams,
 } from "../src/lib/tistory-publish";
 
 // 발행 경로 중 브라우저 없이 검증 가능한 순수 로직.
@@ -68,11 +74,33 @@ describe("tistory-publish pure logic", () => {
       assert.match(out, /<p>\[##_Image\|kage@b1\.jpg[\s\S]*?<h2>/);
     });
 
-    it("drops extra body images when H2 candidates run out", () => {
+    it("inserts all images into real buildPublishHtml output from Markdown ## sections", () => {
+      const rendered = buildPublishHtml("Introduction.\n\n## First\n\nOne.\n\n## Second\n\nTwo.\n\n## Third\n\nThree.", "Summary.");
+      assert.match(rendered, /<h3[\s>]/);
+      const out = insertImagesIntoBody(rendered, primary, body);
+      assert.equal((out.match(/\[##_Image\|/g) ?? []).length, 3);
+      const headings = [...out.matchAll(/<h3[\s>]/g)].map((match) => match.index!);
+      assert.ok(out.indexOf(primary) < headings[0]);
+      assert.ok(out.indexOf(body[0]) > headings[0] && out.indexOf(body[0]) < headings[1]);
+      assert.ok(out.indexOf(body[1]) > headings[1] && out.indexOf(body[1]) < headings[2]);
+      assert.equal(
+        out.replace(/<p>\[##_Image\|[\s\S]*?_##\]<\/p>/g, "").replace(/>\s+</g, "><").trim(),
+        rendered.replace(/>\s+</g, "><").trim()
+      );
+    });
+
+    it("prefers h3 sections even when a legacy h2 title is present", () => {
+      const rendered = "<h2>Title</h2>" + buildPublishHtml("Intro.\n\n## First\n\nOne.\n\n## Second\n\nTwo.", null);
+      const out = insertImagesIntoBody(rendered, primary, body);
+      assert.equal(out.includes(body[0]), false);
+      assert.equal(out.includes(body[1]), false);
+    });
+
+    it("keeps only the representative image for two content sections", () => {
       const short = "<p>도입부.</p>\n<h2>A</h2>\n<p>1</p>\n<h2>B</h2>\n<p>2</p>";
       const out = insertImagesIntoBody(short, primary, body);
-      assert.equal((out.match(/\[##_Image/g) ?? []).length, 2); // 대표 + 후보 H2 1개
-      assert.ok(out.includes(body[0]));
+      assert.equal((out.match(/\[##_Image/g) ?? []).length, 1);
+      assert.equal(out.includes(body[0]), false);
       assert.equal(out.includes(body[1]), false);
     });
 
@@ -118,6 +146,18 @@ describe("tistory-publish pure logic", () => {
   });
 
   describe("withImageAlt", () => {
+    it("associates surviving uploads with their own descriptions after a middle failure", () => {
+      const survivors = [
+        { alt: "first successful image" },
+        { alt: "third successful image" },
+      ];
+      const placeholders = ["first", "third"].map((name) => `[##_Image|kage@${name}.jpg|CDM|1.3|{}_##]`);
+      const out = associateBodyImageAlts(placeholders, survivors);
+      assert.match(out[0], /first.jpg.*"alt":"first successful image"/);
+      assert.match(out[1], /third.jpg.*"alt":"third successful image"/);
+      assert.throws(() => associateBodyImageAlts(placeholders.slice(1), survivors), /cannot safely associate/);
+      assert.throws(() => associateBodyImageAlts([...placeholders, placeholders[0]], survivors), /cannot safely associate/);
+    });
     it("injects alt into the placeholder's JSON options", () => {
       const ph = '[##_Image|kage@abc/def.jpg|CDM|1.3|{"originWidth":1536,"originHeight":1024}_##]';
       const out = withImageAlt(ph, "claude code 사용법 — 설치 가이드");
@@ -189,5 +229,69 @@ describe("tistory-publish pure logic", () => {
       assert.equal(err.diagnosticsDir, "/tmp/diag");
       assert.ok(err instanceof Error);
     });
+  });
+});
+
+describe("mocked final submission boundaries", () => {
+  const planned = new Date(2026, 8, 21, 9, 7);
+  const params: UploadParams = { title: "Test", html: "<p>Body</p>", tags: [], category: null, thumbnailPath: null, scheduledAt: planned };
+
+  function mockPage(values: Record<string, string> = {}, failure?: string) {
+    const events: string[] = [];
+    const readback: Record<string, string> = {
+      ".box_date": "2026. 9. 21.", "#dateHour": "09", "#dateMinute": "07", "button.btn_date.on": "예약", ...values,
+    };
+    const locator = (selector: string): unknown => ({
+      first() { return this; },
+      locator,
+      async waitFor() {},
+      async click(options: { trial?: boolean }) { events.push(options.trial ? "trial" : "click"); },
+      async inputValue() { if (failure === selector) throw new Error("read failed"); return readback[selector]; },
+      async textContent() { if (failure === selector) throw new Error("read failed"); return readback[selector]; },
+    });
+    const page = {
+      locator,
+      async waitForTimeout() {},
+      async waitForResponse() {
+        events.push("listen");
+        return { ok: () => true, status: () => 200, json: async () => ({ success: true, draft: { sequence: 42 } }) };
+      },
+    } as unknown as Page;
+    return { page, events };
+  }
+
+  it("checks readback and fences before the real scheduled click", async () => {
+    const { page, events } = mockPage();
+    await submitScheduledPost(page, { ...params, onSubmissionStart: () => { events.push("fence"); } });
+    assert.deepEqual(events, ["trial", "fence", "click"]);
+  });
+
+  for (const [selector, wrong] of [[".box_date", "2026. 10. 21."], ["#dateHour", "10"], ["#dateMinute", "08"], ["button.btn_date.on", "현재"], [".box_date", "?"]]) {
+    it(`fails closed on incorrect ${selector}=${wrong}`, async () => {
+      const { page, events } = mockPage({ [selector]: wrong });
+      await assert.rejects(() => submitScheduledPost(page, { ...params, onSubmissionStart: () => { events.push("fence"); } }), /readback mismatch/);
+      assert.deepEqual(events, ["trial"]);
+    });
+  }
+
+  for (const selector of [".box_date", "#dateHour", "#dateMinute", "button.btn_date.on"]) {
+    it(`fails closed when ${selector} cannot be read`, async () => {
+      const { page, events } = mockPage({}, selector);
+      await assert.rejects(() => submitScheduledPost(page, params), /read failed/);
+      assert.deepEqual(events, ["trial"]);
+    });
+  }
+
+  it("fences draft saving before listening for its response and dispatching the click", async () => {
+    const { page, events } = mockPage();
+    const result = await submitDraftSave(page, { ...params, onSubmissionStart: () => { events.push("fence"); } });
+    assert.deepEqual(events, ["trial", "fence", "listen", "click"]);
+    assert.equal(result.draftSequence, 42);
+  });
+
+  it("never submits a draft if its durable fence fails", async () => {
+    const { page, events } = mockPage();
+    await assert.rejects(() => submitDraftSave(page, { ...params, onSubmissionStart: () => { throw new Error("DB fence failed"); } }), /DB fence failed/);
+    assert.deepEqual(events, ["trial"]);
   });
 });

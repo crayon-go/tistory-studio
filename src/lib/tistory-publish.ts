@@ -11,6 +11,7 @@ import fs from "node:fs";
 import { type Browser, type BrowserContext, type Page } from "playwright";
 import { dataDir } from "./db";
 import { blogUrl } from "./blog-url";
+import { insertArticleImages, withBodyImageSlots, type BodyImageSlot } from "./article-layout";
 import { launchStealth, newStealthPage, humanType, humanPause, detectCaptcha } from "./browser-stealth";
 import {
   countBodyImages,
@@ -92,9 +93,9 @@ export interface UploadParams {
   category: string | null;
   thumbnailPath: string | null; // 대표 이미지 파일 경로 (jpg)
   imageAlt?: string | null; // 검증된 시각 브리프에서 생성한 본문 이미지 설명.
-  // 본문 삽화 — 대표 이미지 뒤에 순서대로 업로드해 H2 경계에 분산 삽입한다.
+  // 본문 삽화 — 대표 이미지 뒤에 순서대로 업로드해 섹션 경계에 분산 삽입한다.
   // 비어 있으면 대표 이미지 1장만 넣는 기존 동작과 같다.
-  bodyImages?: { path: string; alt: string }[];
+  bodyImages?: { path: string; alt: string; slot?: BodyImageSlot }[];
   scheduledAt: Date;
   homeTopic?: string | null; // 티스토리 '홈주제' (예: "IT·인터넷"). 없으면 미선택.
   // 단계별 진행 콜백 (UI 프로그레스용). label: 한글 단계명, pct: 0~100
@@ -172,6 +173,11 @@ const CAPTCHA_MESSAGE =
 // 안내가 달라야 하므로(임시저장까지 막히면 인계 모드 자체가 불가) 메시지를 분리한다.
 const DRAFT_CAPTCHA_MESSAGE =
   "임시저장이 카카오 캡차로 막혔습니다. 임시저장은 원래 캡차를 타지 않으므로 티스토리 정책 변경일 수 있습니다. 티스토리 관리자에서 직접 임시저장/발행해주세요.";
+
+// 기존 글 본문 수정(소급 수익화) 경로의 캡차. 발행 경로와 달리 사람이 옆에서
+// 풀어줄 수 있으므로(headful) 안내가 "다시 실행"이지 "포기"가 아니다.
+const MONETIZE_CAPTCHA_MESSAGE =
+  "카카오 캡차(자동입력 방지)가 저장을 막았습니다. 이 캡차는 사람만 풀 수 있으니 브라우저를 띄우는 모드로 다시 실행해 직접 풀어주세요.";
 
 function assertSession() {
   if (!fs.existsSync(SESSION_PATH)) {
@@ -253,6 +259,9 @@ interface EditorSessionOptions {
   clipboard?: boolean; // 본문 paste 주입에 클립보드 권한 필요 여부
   // 임시저장 복원 팝업 처리: 신규 글은 '취소'(새 글), 기존 글 수정은 '확인'(원본 로드)
   restorePopup: "cancel" | "confirm";
+  // 브라우저를 보이게 띄운다(기본값은 TISTORY_HEADFUL 환경변수).
+  // 캡차를 사람이 직접 풀어야 하는 경로는 이 값을 켜서 호출한다.
+  headful?: boolean;
   onProgress?: (label: string, pct: number) => void;
   signal?: AbortSignal;
 }
@@ -272,6 +281,7 @@ async function withTistoryEditor<T>(
     currentStep = name;
   };
 
+  const headful = opts.headful ?? HEADFUL;
   let browser: Browser | null = null;
   let context: BrowserContext | null = null;
   let page: Page | null = null;
@@ -285,7 +295,7 @@ async function withTistoryEditor<T>(
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     // 봇 탐지 회피(stealth) 옵션으로 브라우저를 띄운다 — 캡차 트리거 확률을 낮춘다.
-    const launched = await launchStealth({ headless: !HEADFUL, slowMo: SLOWMO, storageState: SESSION_PATH });
+    const launched = await launchStealth({ headless: !headful, slowMo: SLOWMO, storageState: SESSION_PATH });
     browser = launched.browser;
     context = launched.context;
     opts.signal?.throwIfAborted();
@@ -294,7 +304,7 @@ async function withTistoryEditor<T>(
         .grantPermissions(["clipboard-read", "clipboard-write"], { origin: blogUrl() })
         .catch(() => {});
     }
-    page = await newStealthPage(context, { headless: !HEADFUL });
+    page = await newStealthPage(context, { headless: !headful });
 
     // 티스토리는 모드 전환·이탈 시 native confirm()을 띄운다 → 항상 수락.
     // 발행 클릭 후 한도 초과 같은 거부 alert도 여기로 오므로 메시지를 모아둔다.
@@ -342,7 +352,7 @@ async function withTistoryEditor<T>(
       console.error(`${opts.tag} 실패 진단 저장: ${diagnosticsDir}`);
     }
     // 헤드풀이면 멈춘 화면을 볼 수 있도록 잠시 열어둔다.
-    if (HEADFUL && browser) {
+    if (headful && browser) {
       console.error(`${opts.tag} 헤드풀 모드 — 15초간 브라우저를 열어둡니다. 화면을 확인하세요.`);
       await new Promise((r) => setTimeout(r, 15000));
     }
@@ -352,7 +362,11 @@ async function withTistoryEditor<T>(
     if (rejection) {
       throw new TistoryPublishError(`[${currentStep}] ${rejection}`, currentStep, diagnosticsDir, true);
     }
-    if (msg.includes(CAPTCHA_MESSAGE) || msg.includes(DRAFT_CAPTCHA_MESSAGE)) {
+    if (
+      msg.includes(CAPTCHA_MESSAGE) ||
+      msg.includes(DRAFT_CAPTCHA_MESSAGE) ||
+      msg.includes(MONETIZE_CAPTCHA_MESSAGE)
+    ) {
       throw new TistoryPublishError(`[${currentStep}] ${msg}`, currentStep, diagnosticsDir, true);
     }
     throw new TistoryPublishError(`[${currentStep}] ${msg}`, currentStep, diagnosticsDir);
@@ -478,6 +492,20 @@ async function runDraftSave(
 
   setStep("임시저장 클릭");
   step("임시저장 클릭...", 90, "임시저장");
+  const result = await submitDraftSave(page, params);
+  step(`임시저장 완료: sequence ${result.draftSequence}`, 100, "임시저장 완료");
+  return result;
+}
+
+export async function submitDraftSave(page: Page, params: UploadParams): Promise<UploadResult> {
+  const button = page.locator(SELECTORS.draftSaveButton).first();
+  await button.waitFor({ state: "visible", timeout: 8000 }).catch(() => {
+    throw new Error(`[tistory] '임시저장' 버튼을 찾지 못했습니다. 셀렉터 확인 필요: ${SELECTORS.draftSaveButton}`);
+  });
+  await page.waitForTimeout(2500);
+  await button.click({ trial: true, timeout: 4000 });
+  params.signal?.throwIfAborted();
+  params.onSubmissionStart?.();
   // 임시저장 응답을 가로채 sequence를 확보한다. 클릭 전에 대기를 걸어야 놓치지 않는다.
   const savePromise = page
     .waitForResponse(
@@ -488,15 +516,6 @@ async function runDraftSave(
     )
     .catch(() => null);
 
-  const button = page.locator(SELECTORS.draftSaveButton).first();
-  await button.waitFor({ state: "visible", timeout: 8000 }).catch(() => {
-    throw new Error(`[tistory] '임시저장' 버튼을 찾지 못했습니다. 셀렉터 확인 필요: ${SELECTORS.draftSaveButton}`);
-  });
-  // 에디터는 이미지 업로드 중(uploadProgressCount>0)이거나 직전 저장 후 2초가 지나지
-  // 않으면 클릭을 무시한다(post-editor.min.js). 본문 주입 뒤 체류를 지났으니 둘 다
-  // 해소된 상태지만, 자동저장과 겹치는 순간을 피하려 한 번 더 여유를 둔다.
-  await page.waitForTimeout(2500);
-  params.signal?.throwIfAborted();
   await button.click({ timeout: 8000 });
 
   const response = await savePromise;
@@ -514,11 +533,6 @@ async function runDraftSave(
     throw new Error(outcome.error);
   }
 
-  step(
-    `임시저장 완료 — sequence ${outcome.sequence} (임시저장 총 ${outcome.total ?? "?"}개)`,
-    100,
-    "임시저장 완료"
-  );
   return { draftSequence: outcome.sequence };
 }
 
@@ -554,7 +568,7 @@ export function classifyDraftSave(input: {
     return { ok: false, error: `임시저장 실패 — HTTP ${input.status}` };
   }
   const sequence = typeof input.body?.draft?.sequence === "number" ? input.body.draft.sequence : null;
-  if (input.body?.success !== true || sequence === null) {
+  if (input.body?.success !== true || sequence === null || !Number.isSafeInteger(sequence) || sequence <= 0) {
     return {
       ok: false,
       error: `임시저장 응답을 해석하지 못했습니다: ${JSON.stringify(input.body)?.slice(0, 200)}`,
@@ -573,11 +587,12 @@ async function composePost(
 ): Promise<void> {
     // 본문 이미지: 기본모드에서 에디터로 업로드 → 티스토리가 [##_Image|...] 플레이스홀더 삽입.
     // 이후 HTML 모드로 전환해 그 플레이스홀더 문자열을 추출, 대표 이미지는 첫 문단 뒤에,
-    // 나머지는 H2 경계에 분산 삽입한다.
+    // 나머지는 섹션 경계에 분산 삽입한다.
     // (본문 첫 이미지가 티스토리에서 자동으로 대표이미지가 되므로 별도 대표이미지 업로드 불필요.)
     //
     // 본문 이미지 업로드가 실패하면 그 장만 건너뛴다 — 대표 이미지만 있으면 발행은 가능하다.
-    const bodyImages = params.bodyImages ?? [];
+    const bodyImages = withBodyImageSlots(params.bodyImages ?? []);
+    const uploadedBodyImages: typeof bodyImages = [];
     if (params.thumbnailPath) {
       if (!params.imageAlt?.trim()) throw new Error("대표 이미지 설명(alt)이 없습니다.");
       setStep("본문 이미지 업로드");
@@ -589,7 +604,9 @@ async function composePost(
         step(`본문 삽화 업로드 ${index + 1}/${bodyImages.length}...`, 22 + index * 3, "이미지 업로드");
         try {
           await uploadBodyImage(page, image.path);
+          uploadedBodyImages.push(image);
         } catch (error) {
+          if (error instanceof TistoryPublishError) throw error;
           // 삽화는 부가 요소 — 실패해도 발행을 막지 않는다.
           step(
             `본문 삽화 ${index + 1} 업로드 실패, 건너뜀: ${error instanceof Error ? error.message : String(error)}`
@@ -604,16 +621,13 @@ async function composePost(
 
     // 업로드로 삽입된 이미지 플레이스홀더 추출 (업로드 순서 = 배열 순서)
     let imagePlaceholder: string | null = null;
-    let bodyPlaceholders: string[] = [];
+    let bodyPlaceholders: { slot: BodyImageSlot; placeholder: string }[] = [];
     if (params.thumbnailPath) {
       const placeholders = await extractImagePlaceholders(page);
       if (placeholders.length === 0) throw new Error("대표 이미지 플레이스홀더를 추출하지 못했습니다.");
       imagePlaceholder = placeholders[0];
-      // 업로드에 성공한 삽화만 alt를 붙여 남긴다. 업로드 실패로 장수가 어긋나면
-      // 추출된 개수를 신뢰한다 (alt는 순서대로 대응).
-      bodyPlaceholders = placeholders.slice(1).map((placeholder, index) =>
-        withImageAlt(placeholder, bodyImages[index]?.alt ?? params.imageAlt)
-      );
+      bodyPlaceholders = associateBodyImageAlts(placeholders.slice(1), uploadedBodyImages)
+        .map((placeholder, index) => ({ slot: uploadedBodyImages[index].slot, placeholder }));
       step(`이미지 플레이스홀더 확보: 대표 1장 + 삽화 ${bodyPlaceholders.length}장`);
     }
 
@@ -696,24 +710,11 @@ async function runUpload(
     step(`예약 시각 설정: ${params.scheduledAt.toLocaleString()}`, 88, "예약 시각");
     await setReservation(page, params.scheduledAt);
 
-    // 발행 직전 실제 입력값을 읽어 로그 (예약 검증 실패 디버깅용)
     const layer = page.locator(SELECTORS.publishLayer);
-    const dateText = (await layer.locator(".box_date").first().textContent().catch(() => "?"))?.trim();
-    const hourVal = await layer.locator("#dateHour").inputValue().catch(() => "?");
-    const minVal = await layer.locator("#dateMinute").inputValue().catch(() => "?");
-    const reserveOn = await layer.locator("button.btn_date.on").first().textContent().catch(() => "?");
-    step(`발행 직전 상태 → 토글:'${reserveOn?.trim()}' 날짜:'${dateText}' 시:'${hourVal}' 분:'${minVal}'`);
 
     setStep("최종 발행 클릭");
     step("최종 발행 클릭...", 95, "발행 중");
-    const finalPublishButton = page.locator(SELECTORS.finalPublishButton).first();
-    await finalPublishButton.waitFor({ state: "visible", timeout: 8000 });
-    // Resolve Playwright actionability before committing the durable submission fence.
-    await finalPublishButton.click({ trial: true, timeout: 4000 });
-    params.signal?.throwIfAborted();
-    params.onSubmissionStart?.();
-    // No await belongs between the durable fence above and dispatching the real click.
-    await finalPublishButton.click({ timeout: 8000 });
+    await submitScheduledPost(page, params);
     await page.waitForTimeout(2500);
 
     // 발행 결과 검증: 레이어가 닫히고 newpost를 벗어났는지 확인.
@@ -1022,10 +1023,15 @@ export async function uploadBodyImage(page: Page, imagePath: string) {
     attachTarget.click({ timeout: 4000 }),
   ]);
   if (!chooser) throw new Error("파일 선택창(filechooser)이 뜨지 않음");
-  await chooser.setFiles(imagePath);
-
-  // CDN 업로드 + 본문 삽입 대기
-  await page.waitForTimeout(6000);
+  try {
+    await chooser.setFiles(imagePath);
+    // CDN 업로드 + 본문 삽입 대기
+    await page.waitForTimeout(6000);
+  } catch (error) {
+    // After file dispatch, failure does not prove absence. Do not skip this image
+    // and risk associating a late insertion with the next successful upload's alt.
+    throw new TistoryPublishError(`Image upload outcome unknown: ${String(error)}`, "image upload", null);
+  }
 }
 
 // HTML 모드(CodeMirror)에서 [##_Image|...] 플레이스홀더를 모두 추출.
@@ -1057,62 +1063,31 @@ export function withImageAlt(placeholder: string, alt: string | null | undefined
   }
 }
 
+export function associateBodyImageAlts(
+  placeholders: string[],
+  uploadedImages: { alt: string }[]
+): string[] {
+  // A late/unknown upload must not silently shift every subsequent description.
+  if (placeholders.length !== uploadedImages.length) {
+    throw new Error("Image upload results do not match placeholders; cannot safely associate alt text.");
+  }
+  return placeholders.map((placeholder, index) => withImageAlt(placeholder, uploadedImages[index].alt));
+}
+
 // 본문 HTML의 첫 문단(써머리) 다음에 이미지 플레이스홀더를 삽입.
 // 티스토리는 플레이스홀더가 자체 <p> 블록으로 한 줄에 있어야 발행 시 이미지로 변환한다.
 export function insertImageAfterSummary(html: string, placeholder: string): string {
-  const block = `<p>${placeholder}</p>`;
-  // 첫 번째 닫는 </p> 다음에 삽입 (첫 문단 = 도입부 써머리로 간주)
-  const idx = html.search(/<\/p>/i);
-  if (idx >= 0) {
-    const cut = idx + "</p>".length;
-    return html.slice(0, cut) + "\n" + block + "\n" + html.slice(cut);
-  }
-  // <p>가 없으면 맨 앞에 삽입
-  return block + "\n" + html;
+  return insertArticleImages(html, `<p>${placeholder}</p>`).trimStart();
 }
 
-// 본문 이미지를 H2 경계에 분산 삽입.
-//
-// 대표 이미지(첫 번째)는 첫 문단 뒤에 — 티스토리가 본문 첫 이미지를 대표 이미지로
-// 자동 지정하기 때문에 위치가 고정이다. 나머지는 H2 섹션 사이에 균등 분배해서
-// 4,000~6,000자 글이 글덩어리로 보이지 않게 한다.
-//
-// 본문 이미지가 없으면(생성 실패) 대표 이미지만 넣고 조용히 넘어간다 — 발행을 막지 않는다.
+// Shared section-end placement; string-only callers retain deterministic slot order.
 export function insertImagesIntoBody(
   html: string,
   primary: string,
-  bodyPlaceholders: string[]
+  bodyPlaceholders: (string | { slot: BodyImageSlot; placeholder: string })[]
 ): string {
-  const withPrimary = insertImageAfterSummary(html, primary);
-  if (bodyPlaceholders.length === 0) return withPrimary;
-
-  // 대표 이미지 삽입 지점 이후의 H2 시작 위치만 후보로 삼는다.
-  const h2Offsets: number[] = [];
-  const re = /<h2[\s>]/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(withPrimary)) !== null) h2Offsets.push(match.index);
-
-  // 첫 H2 앞에는 이미 대표 이미지가 있으므로 두 번째 H2부터 후보로 쓴다.
-  const candidates = h2Offsets.slice(1);
-  if (candidates.length === 0) return withPrimary;
-
-  const used = bodyPlaceholders.slice(0, candidates.length);
-  // 후보 H2를 균등 간격으로 골라 삽입 지점을 정한다.
-  const step = candidates.length / used.length;
-  const targets = used.map((placeholder, index) => ({
-    offset: candidates[Math.min(candidates.length - 1, Math.floor(index * step))],
-    placeholder,
-  }));
-
-  // 뒤에서부터 삽입해야 앞선 offset이 밀리지 않는다.
-  let result = withPrimary;
-  for (const target of [...targets].reverse()) {
-    result =
-      result.slice(0, target.offset) +
-      `<p>${target.placeholder}</p>\n` +
-      result.slice(target.offset);
-  }
-  return result;
+  const images = withBodyImageSlots(bodyPlaceholders.map((image) => typeof image === "string" ? { slot: undefined, placeholder: image } : image));
+  return insertArticleImages(html, `<p>${primary}</p>`, images.map((image) => ({ slot: image.slot, html: `<p>${image.placeholder}</p>` }))).trimStart();
 }
 
 // 발행 직전 이미지 마크업 검증.
@@ -1190,6 +1165,32 @@ async function setReservation(page: Page, scheduledAt: Date) {
   await fillReservationDateTime(page, scheduledAt);
 }
 
+async function assertReservationReadback(page: Page, planned: Date): Promise<void> {
+  const layer = page.locator(SELECTORS.publishLayer);
+  const date = (await layer.locator(".box_date").first().textContent())?.trim() ?? "";
+  const hour = await layer.locator("#dateHour").inputValue();
+  const minute = await layer.locator("#dateMinute").inputValue();
+  const toggle = (await layer.locator("button.btn_date.on").first().textContent())?.trim();
+  const parts = date.match(/^(\d{4})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})\s*[.일]?$/);
+  if (!Number.isFinite(planned.getTime()) || toggle !== "예약" || !parts ||
+      Number(parts[1]) !== planned.getFullYear() || Number(parts[2]) !== planned.getMonth() + 1 ||
+      Number(parts[3]) !== planned.getDate() || !/^\d{1,2}$/.test(hour) || !/^\d{1,2}$/.test(minute) ||
+      Number(hour) !== planned.getHours() || Number(minute) !== planned.getMinutes()) {
+    throw new Error(`Reservation readback mismatch: ${toggle} / ${date} / ${hour}:${minute}; planned ${planned.toString()}`);
+  }
+}
+
+export async function submitScheduledPost(page: Page, params: UploadParams): Promise<void> {
+  const button = page.locator(SELECTORS.finalPublishButton).first();
+  await button.waitFor({ state: "visible", timeout: 8000 });
+  await button.click({ trial: true, timeout: 4000 });
+  await assertReservationReadback(page, params.scheduledAt);
+  params.signal?.throwIfAborted();
+  params.onSubmissionStart?.();
+  // No await between the durable fence and dispatching the real click.
+  await button.click({ timeout: 8000 });
+}
+
 // 예약 날짜/시간 입력.
 // 구조 (2026-06 검증): 시 = input#dateHour(number), 분 = input#dateMinute(number),
 // 날짜 = div.box_date (캘린더 위젯; value 속성 없음 → 클릭해 달력에서 날짜 선택).
@@ -1205,8 +1206,8 @@ async function fillReservationDateTime(page: Page, d: Date) {
   await setNumberInput(layer.locator("#dateMinute"), d.getMinutes());
 
   // 3) 검증 — 실제 반영값 확인. 어긋나면 한 번 더 시도.
-  const hourOk = (await layer.locator("#dateHour").inputValue().catch(() => "")) === String(d.getHours());
-  const minOk = (await layer.locator("#dateMinute").inputValue().catch(() => "")) === String(d.getMinutes());
+  const hourOk = (await layer.locator("#dateHour").inputValue()) === String(d.getHours());
+  const minOk = (await layer.locator("#dateMinute").inputValue()) === String(d.getMinutes());
   if (!hourOk) await setNumberInput(layer.locator("#dateHour"), d.getHours());
   if (!minOk) await setNumberInput(layer.locator("#dateMinute"), d.getMinutes());
 }
@@ -1228,9 +1229,9 @@ async function setNumberInput(loc: import("playwright").Locator, value: number) 
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
     }, value);
-    await input.blur().catch(() => {});
+    await input.blur();
   } catch {
-    console.warn("[tistory] 예약 시/분 입력 실패");
+    throw new Error("[tistory] 예약 시/분 입력 실패");
   }
 }
 
@@ -1249,9 +1250,9 @@ async function pickCalendarDate(page: Page, layer: import("playwright").Locator,
 
     // 헤더의 "YYYY년 M월"을 읽어 목표 월까지 이동 (최대 24개월 안전 가드).
     for (let i = 0; i < 24; i++) {
-      const header = (await cal.textContent().catch(() => "")) ?? "";
+      const header = (await cal.textContent()) ?? "";
       const m = header.match(/(\d{4})\s*년\s*(\d{1,2})\s*월/);
-      if (!m) break;
+      if (!m) throw new Error("Calendar month unreadable");
       const diff = (targetYear - Number(m[1])) * 12 + (targetMonth - Number(m[2]));
       if (diff === 0) break;
       const btn = diff > 0 ? cal.locator("button.btn_next") : cal.locator("button.btn_prev");
@@ -1267,7 +1268,7 @@ async function pickCalendarDate(page: Page, layer: import("playwright").Locator,
     await dayBtn.click({ timeout: 3000 });
     await page.waitForTimeout(300);
   } catch {
-    console.warn(
+    throw new Error(
       `[tistory] 예약 날짜(${targetYear}-${targetMonth}-${targetDay}) 캘린더 선택 실패 — 달력 위젯 셀렉터 확인 필요`
     );
   }
@@ -1409,6 +1410,176 @@ async function runEditTitleAndIntro(
     };
 }
 
+
+// 소급 수익화는 사람이 옆에 앉아 돌리는 스크립트다. 저장 클릭 뒤 dkaptcha가 뜨면
+// 봇은 풀 수 없지만(계정 플래그) 사람은 풀 수 있으므로, 화면을 열어둔 채 기다린다.
+const MONETIZE_CAPTCHA_WAIT_MS = Math.max(
+  10_000,
+  Number(process.env.TISTORY_CAPTCHA_WAIT_MS ?? 300_000)
+);
+
+export interface MonetizePostParams {
+  postId: number;
+  /**
+   * 본문 HTML을 받아 수익화 블록을 넣은 HTML을 돌려주는 순수 함수.
+   * 무엇을 넣을지(광고/제휴)는 article-enhance가 결정하고, 여기서는 운반만 한다 —
+   * 삽입 규칙을 브라우저 자동화 코드 안에 두면 단위 테스트가 불가능해진다.
+   */
+  transform: (html: string) => { html: string; detail: string };
+  /** 브라우저를 보이게 띄운다 — 캡차가 뜨면 사람이 직접 풀 수 있어야 하므로 기본 true. */
+  headful?: boolean;
+  onProgress?: (label: string, pct: number) => void;
+  signal?: AbortSignal;
+  onSubmissionStart?: () => void;
+}
+
+export interface MonetizePostResult {
+  url?: string;
+  changed: boolean; // 본문이 실제로 바뀌어 저장까지 갔는지
+  detail: string;
+  imagesBefore: number;
+  imagesAfter: number;
+  bodyLenBefore: number;
+  bodyLenAfter: number;
+}
+
+/**
+ * 이미 발행된 글의 "본문만" 고쳐 다시 저장한다 (제목·태그·카테고리는 건드리지 않는다).
+ * 소급 수익화(인아티클 광고·제휴 CTA) 전용 경로.
+ *
+ * transform이 본문을 바꾸지 않으면 저장 레이어를 아예 열지 않고 끝낸다 —
+ * 이미 광고가 있는 글을 재실행했을 때 티스토리 발행 카운트를 헛되이 태우지 않기 위함.
+ */
+export async function editPostMonetization(
+  params: MonetizePostParams
+): Promise<MonetizePostResult> {
+  const headful = params.headful ?? true;
+  return withTistoryEditor(
+    {
+      url: SELECTORS.editPostUrl(params.postId),
+      tag: `[tistory:monetize#${params.postId}]`,
+      diagnosticsTitle: `monetize-${params.postId}`,
+      restorePopup: "confirm",
+      headful,
+      onProgress: params.onProgress,
+      signal: params.signal,
+    },
+    async ({ page, step, setStep }) => {
+      setStep("HTML 모드 전환");
+      step("HTML 모드 전환...", 25, "본문 읽는 중");
+      await switchToHtmlMode(page);
+      await page.waitForTimeout(800);
+
+      setStep("본문 읽기");
+      const bodyBefore = await readHtmlBody(page);
+      if (bodyBefore.trim().length < 50) {
+        throw new Error(
+          `본문을 읽지 못했습니다(${bodyBefore.length}자). 글이 로드되지 않았거나 복원 팝업 처리 실패.`
+        );
+      }
+      const imagesBefore = countBodyImages(bodyBefore);
+      step(`본문 로드됨: ${bodyBefore.length}자 / 이미지 ${imagesBefore}개`);
+
+      setStep("수익화 블록 삽입");
+      const { html: bodyAfter, detail } = params.transform(bodyBefore);
+      const imagesAfter = countBodyImages(bodyAfter);
+
+      if (bodyAfter === bodyBefore) {
+        step(`변경 없음 — 저장하지 않고 종료 (${detail})`);
+        return {
+          changed: false,
+          detail,
+          imagesBefore,
+          imagesAfter,
+          bodyLenBefore: bodyBefore.length,
+          bodyLenAfter: bodyAfter.length,
+        };
+      }
+
+      const violations = editSafetyViolations({
+        bodyBefore,
+        bodyAfter,
+        imagesBefore,
+        imagesAfter,
+      });
+      if (violations.length > 0) {
+        throw new Error(`안전장치 발동 — 저장 취소: ${violations.join(" / ")}`);
+      }
+
+      setStep("본문 주입");
+      step(`본문 주입 (${detail})`, 70, "본문 적용");
+      await injectHtml(page, bodyAfter);
+      await page.waitForTimeout(500);
+
+      setStep("발행 레이어 열기");
+      step("저장 레이어 열기...", 82, "저장 준비");
+      await clickFirst(page, SELECTORS.publishLayerButton, "발행 레이어 열기");
+      await page.locator(SELECTORS.publishLayer).waitFor({ state: "visible", timeout: 8000 });
+
+      setStep("최종 저장 클릭");
+      step("최종 저장(수정 발행) 클릭...", 95, "저장 중");
+      params.signal?.throwIfAborted();
+      params.onSubmissionStart?.();
+      await clickFirst(page, SELECTORS.finalPublishButton, "최종 저장");
+      await page.waitForTimeout(2500);
+
+      // 저장이 끝났는지 판정: 에디터를 떠났거나(목록/글로 이동) 저장 레이어가 닫혔으면 완료.
+      // 실제 반영 여부는 호출부가 발행된 페이지를 다시 받아 광고 수로 검증한다.
+      const saveSettled = async () => {
+        const current = page.url();
+        const layerOpen = await page
+          .locator(SELECTORS.publishLayer)
+          .isVisible()
+          .catch(() => false);
+        return { url: current, layerOpen, done: !/\/manage\/newpost/.test(current) || !layerOpen };
+      };
+
+      let state = await saveSettled();
+      step(`저장 후 → URL:'${state.url}' 레이어열림:${state.layerOpen}`);
+
+      if (!state.done) {
+        // 저장이 멈춘 진짜 이유는 대개 셀렉터가 아니라 캡차다. 구분해서 알려준다.
+        const captcha = await detectCaptcha(page);
+        if (captcha && !headful) throw new Error(MONETIZE_CAPTCHA_MESSAGE);
+        if (captcha) {
+          const waitSec = Math.round(MONETIZE_CAPTCHA_WAIT_MS / 1000);
+          step(
+            `⚠️ 카카오 캡차가 떴습니다. 열려 있는 브라우저에서 직접 풀고 저장 버튼을 눌러주세요 — ${waitSec}초까지 기다립니다.`,
+            95,
+            "캡차 대기 중"
+          );
+          const deadline = Date.now() + MONETIZE_CAPTCHA_WAIT_MS;
+          while (Date.now() < deadline) {
+            params.signal?.throwIfAborted();
+            await page.waitForTimeout(2000);
+            state = await saveSettled();
+            if (state.done) break;
+          }
+          if (!state.done) {
+            throw new Error(
+              `캡차 대기 ${waitSec}초가 지났는데도 저장이 끝나지 않았습니다. 캡차를 풀고 저장을 눌렀는지 확인한 뒤 다시 실행하세요.`
+            );
+          }
+          step("캡차 통과 — 저장 완료됨", 98, "저장 중");
+        } else {
+          throw new Error("수정 미완료 — 저장 레이어가 닫히지 않음. 셀렉터/입력값 확인 필요");
+        }
+      }
+
+      const url = state.url;
+      step(`완료. 결과 URL: ${url}`);
+      return {
+        url: /tistory\.com\/\d+/.test(url) ? url : undefined,
+        changed: true,
+        detail,
+        imagesBefore,
+        imagesAfter,
+        bodyLenBefore: bodyBefore.length,
+        bodyLenAfter: bodyAfter.length,
+      };
+    }
+  );
+}
 
 // 기존 글 수정 시 '이어서 작성' 팝업 처리.
 // 신규 글의 dismissRestorePopup은 '취소'를 눌러 새 글로 시작하지만,

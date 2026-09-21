@@ -4,19 +4,22 @@ import { inheritDraftContentAudit } from "@/lib/content-audit-store";
 import { parseEvidenceBundle } from "@/lib/content-policy";
 import {
   generateAllThumbnailsStreaming,
+  isThumbnailSlotAvailable,
+  UNAVAILABLE_THUMBNAIL_MESSAGE,
   SLOT_DEFINITIONS,
   type GeneratedThumbnailCandidate,
   type SlotKey,
 } from "@/lib/thumbnails";
 import { sseController, SSE_HEADERS } from "@/lib/sse";
 import { PRIMARY_SLOT, type ThumbnailCandidate } from "@/lib/thumbnails-types";
+import { normalizeThumbnailSlots } from "@/lib/thumbnail-cache";
 import {
   deleteThumbnailDir,
   persistThumbnailAtomically,
   thumbnailUrl,
 } from "@/lib/thumbnail-storage";
 
-// gpt-image-2(최대 10분) 실패 시 gpt-image-1.5(최대 2분)로 순차 폴백 → 최악 12분.
+// gpt-image-2.5(최대 10분) 실패 시 gpt-image-1.5(최대 2분)로 순차 폴백 → 최악 12분.
 export const maxDuration = 780;
 
 interface SlotState {
@@ -38,7 +41,8 @@ export async function GET(
 ) {
   const { id } = await params;
   const row = db()
-    .prepare("SELECT payload, generated_at FROM draft_thumbnails WHERE draft_id = ?")
+    .prepare(`SELECT dt.payload, dt.generated_at FROM draft_thumbnails dt
+      JOIN drafts d ON d.id = dt.draft_id WHERE dt.draft_id = ?`)
     .get(Number(id)) as { payload: string; generated_at: string } | undefined;
   if (!row) return NextResponse.json({ slots: null });
   try {
@@ -48,7 +52,10 @@ export async function GET(
     if (!parsed.slots.some((s) => s.key === "main")) {
       return NextResponse.json({ slots: null });
     }
-    return NextResponse.json({ slots: parsed.slots, generatedAt: row.generated_at });
+    return NextResponse.json({
+      slots: normalizeThumbnailSlots(parsed.slots),
+      generatedAt: row.generated_at,
+    });
   } catch {
     return NextResponse.json({ slots: null });
   }
@@ -99,16 +106,17 @@ export async function POST(
     title: draft.title,
     keyword: draft.keyword,
     category: draft.topic_category,
-    bodySummary: (draft.body_md ?? "").slice(0, 500),
     bodyFull: draft.body_md ?? "",
-    evidence: parseEvidenceBundle(draft.evidence_bundle)?.entries.map((entry) => entry.fact) ?? [],
+    evidence: parseEvidenceBundle(draft.evidence_bundle)?.entries
+      .filter((entry) => entry.type === "OFFICIAL_SOURCE" && entry.sourceUrl)
+      .map((entry) => `${entry.source}: ${entry.fact}`) ?? [],
   };
 
-  // 초기 슬롯 상태 — 모두 pending
-  const slotsState: SlotState[] = SLOT_DEFINITIONS.map((s) => ({
-    key: s.key,
-    status: "pending" as const,
-  }));
+  const slotsState: SlotState[] = SLOT_DEFINITIONS.map(({ key }) =>
+    isThumbnailSlotAvailable(ctx.bodyFull, key)
+      ? { key, status: "pending" }
+      : { key, status: "failed", error: UNAVAILABLE_THUMBNAIL_MESSAGE }
+  );
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -120,9 +128,10 @@ export async function POST(
       };
       req.signal.addEventListener("abort", onAbort);
 
-      // 1. 초기 상태 (메인 슬롯 정의 + pending 표시)
+      // 상태를 지원하는 클라이언트와 기존 init/slot 소비자 모두 지원한다.
       send("init", {
         slots: SLOT_DEFINITIONS.map((s) => ({
+          ...slotsState.find((slot) => slot.key === s.key),
           key: s.key,
           modelTag: s.modelTag,
         })),
@@ -175,6 +184,12 @@ export async function POST(
         if (!aborted) send("done", {});
       } catch (err) {
         if (!aborted) {
+          for (const slot of slotsState) {
+            if (slot.status !== "pending") continue;
+            slot.status = "failed";
+            slot.error = "생성이 완료되지 않았습니다. 다시 생성해 주세요.";
+            send("slot", slot);
+          }
           send("error", {
             message: err instanceof Error ? err.message : String(err),
           });

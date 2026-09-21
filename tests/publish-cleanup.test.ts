@@ -53,8 +53,9 @@ describe("publish leftover cleanup", () => {
     assert.equal(batchMod.getPublishBatch(fixture.jobId)?.unresolved, 1);
   });
 
-  it("clears an uncertain item whose fence was already cancelled, releasing the stale batch from the screen", () => {
+  it("clears explicitly resolved residue whose fence was already cancelled", () => {
     const fixture = insertBatch([{ status: "uncertain", withCancelledFence: true }, { status: "cancelled" }]);
+    dbMod.db().prepare("UPDATE publish_job_items SET resolution_outcome = 'confirmed_absent' WHERE id = ?").run(fixture.itemIds[0]);
     const result = cleanup.clearPublishLeftovers();
     assert.equal(result.uncertainCleared, 1);
     assert.equal(result.cancelledCleared, 1);
@@ -63,6 +64,35 @@ describe("publish leftover cleanup", () => {
     assert.equal(batchMod.getActivePublishBatch(), null);
     assert.equal(batchMod.getPublishBatch(fixture.jobId)?.total, 0);
   });
+
+  it("does not mistake a cancelled local fence for an explicit remote resolution", () => {
+    const fixture = insertBatch([{ status: "uncertain", withCancelledFence: true }]);
+    const result = cleanup.clearPublishLeftovers();
+    assert.equal(result.uncertainCleared, 0);
+    assert.equal(result.uncertainKept, 1);
+    assert.equal(batchMod.getActivePublishBatch()?.id, fixture.jobId);
+  });
+
+  for (const mode of ["draft", "publish"]) {
+    it(`keeps ${mode} uncertainty visible without a post, including previously hidden rows`, async () => {
+      const fixture = insertBatch([{ status: "uncertain" }, { status: "cancelled" }]);
+      dbMod.db().prepare("UPDATE publish_job_items SET mode = ?, cleared_at = datetime('now') WHERE id = ?")
+        .run(mode, fixture.itemIds[0]);
+      assert.equal(batchMod.getActivePublishBatch()?.id, fixture.jobId, "batch reads revive previously hidden unresolved uncertainty");
+      dbMod.db().prepare("UPDATE publish_job_items SET cleared_at = datetime('now') WHERE id = ?").run(fixture.itemIds[0]);
+      const response = await route.POST();
+      const result = await response.json() as {
+        uncertainCleared: number; uncertainKept: number; batch: { unresolved: number; items: { id: number; postId: number | null }[] };
+      };
+      assert.equal(result.uncertainCleared, 0);
+      assert.equal(result.uncertainKept, 1);
+      assert.equal(result.batch.unresolved, 1);
+      assert.equal(result.batch.items[0].id, fixture.itemIds[0]);
+      assert.equal(result.batch.items[0].postId, null);
+      assert.equal(cleanup.clearPublishLeftovers().uncertainKept, 1);
+      assert.equal(batchMod.getActivePublishBatch()?.id, fixture.jobId);
+    });
+  }
 
   it("leaves items of a still-running batch untouched", () => {
     const fixture = insertBatch([{ status: "cancelled" }], { jobStatus: "running" });
