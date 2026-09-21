@@ -20,6 +20,13 @@ const KIND_PREFIX: Record<BackupKind, string> = {
   "pre-restore": "pre-restore",
 };
 
+export class BackupRestoreConflictError extends Error {
+  constructor() {
+    super("현재 DB의 원격 발행·임시저장·수정 이력을 이 백업으로 보존할 수 없어 복구를 중단했습니다. 현재 DB를 유지하고 해당 이력이 포함된 백업을 선택하세요. 이력을 삭제하거나 초기화해 우회하지 마세요.");
+    this.name = "BackupRestoreConflictError";
+  }
+}
+
 export function backupDir(): string {
   return process.env.TISTORY_BACKUP_DIR
     ? runtimeResolve(process.env.TISTORY_BACKUP_DIR)
@@ -65,10 +72,20 @@ export async function restoreDbBackup(name: string): Promise<{ restored: BackupI
   try {
     fs.copyFileSync(source, candidate);
     validateCandidate(candidate);
+    let snapshotEffects: Set<string>;
+    const assertEffectsPreserved = () => {
+      for (const effect of readRestoreEffects(db())) {
+        if (!snapshotEffects.has(effect)) throw new BackupRestoreConflictError();
+      }
+    };
     // Quarantine the copy before it becomes visible to any worker. A snapshot cannot
     // establish whether its pending writes already happened after the backup.
     const restoredDb = new Database(candidate);
     try {
+      // Compare before quarantine changes snapshot states. A safety copy alone
+      // cannot prevent duplicate writes when newer effect records disappear.
+      snapshotEffects = readRestoreEffects(restoredDb);
+      assertEffectsPreserved();
       restoredDb.transaction(() => {
         restoredDb.exec(`
           UPDATE publish_job_items SET status = 'uncertain', resolution_outcome = NULL,
@@ -95,6 +112,9 @@ export async function restoreDbBackup(name: string): Promise<{ restored: BackupI
       restoredDb.close();
     }
     const safetyBackup = await createDbBackup("pre-restore");
+    // Backup creation yields to other requests. Recheck without another await
+    // before replacing the DB; operators must still stop all other writers.
+    assertEffectsPreserved();
     closeDb();
     removeIfExists(`${dbPath()}-wal`);
     removeIfExists(`${dbPath()}-shm`);
@@ -104,6 +124,42 @@ export async function restoreDbBackup(name: string): Promise<{ restored: BackupI
   } finally {
     removeIfExists(candidate);
   }
+}
+
+function readRestoreEffects(conn: Database.Database): Set<string> {
+  // Project durable effect identity/state, not mutable editor, progress, or
+  // analytics fields. Include cleared/resolved and legacy records as evidence.
+  const queries = [
+    `SELECT p.id, p.draft_id, d.topic_id, p.tistory_url, p.scheduled_at,
+            p.published_at, p.cancelled_at, COALESCE(p.created_at, p.published_at) AS created_at,
+            p.scheduled_verified, p.schedule_verification_detail
+       FROM posts p JOIN drafts d ON d.id = p.draft_id`,
+    `SELECT id, job_id, position, draft_id, topic_id, mode, payload, status,
+            post_id, tistory_url, scheduled_at, handoff_at, resolution_outcome,
+            resolution_note, resolved_at, resolved_by, created_at
+       FROM publish_job_items
+      WHERE status IN ('submitting', 'uncertain', 'scheduled') OR post_id IS NOT NULL
+         OR handoff_at IS NOT NULL OR resolution_outcome IS NOT NULL`,
+    `SELECT id, topic_id, tistory_draft_sequence FROM drafts WHERE tistory_draft_sequence IS NOT NULL`,
+    `SELECT id, created_at, has_post_history FROM topics WHERE has_post_history != 0`,
+    `SELECT id, page, post_id, suggestion_revision, suggested_title,
+            suggested_meta, suggested_intro, state, submission_token, submission_started_at,
+            apply_result, applied_at, resolution_outcome, resolution_note, resolved_at,
+            resolved_by, created_at
+       FROM rewrite_apply_attempts
+      WHERE state IN ('submitting', 'uncertain', 'applied', 'confirmed_absent')
+         OR submission_token IS NOT NULL OR submission_started_at IS NOT NULL
+         OR applied_at IS NOT NULL OR resolution_outcome IS NOT NULL`,
+    `SELECT id, page, applied_at, apply_result, latest_apply_attempt_id
+       FROM content_refresh_tasks WHERE applied_at IS NOT NULL`,
+    `SELECT page, completed_count, last_completed_at, latest_apply_attempt_id
+       FROM content_refresh_history WHERE completed_count > 0 OR last_completed_at IS NOT NULL`,
+    `SELECT id, source_url, target_url, status, result, created_at FROM internal_backlinks`,
+    `SELECT page, post_id, ads_inserted, cta_inserted, detail, applied_at FROM harvest_monetized`,
+  ];
+  return conn.transaction(() => new Set(queries.flatMap((sql, index) =>
+    conn.prepare(sql).raw().all().map((row) => JSON.stringify([index, row]))
+  )))();
 }
 
 export function deleteDbBackup(name: string): BackupInfo {

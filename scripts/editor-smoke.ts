@@ -19,6 +19,7 @@ let smokeTsconfig: string | null = null;
 let originalNextEnv: string | null = null;
 let serverLogs = "";
 let cleaningUp = false;
+let historyScenarios = false;
 
 async function main() {
   originalNextEnv = await readFile(path.join(ROOT, "next-env.d.ts"), "utf8").catch((error) => {
@@ -53,6 +54,7 @@ async function main() {
   const nullDraftErrors: string[] = [];
   const nullDraftMutations: string[] = [];
   let failSave = false;
+  let draftPatchRequests = 0;
   let assistRequested = false;
   let releaseAssist: (() => void) | undefined;
   let healthFails = false;
@@ -155,6 +157,7 @@ async function main() {
       url.origin === origin &&
       url.pathname === `/api/drafts/${draftId}`
     ) {
+      draftPatchRequests++;
       await delay(500);
       if (failSave) {
         await route.fulfill({ status: 503, json: { error: "smoke_save_failed" } });
@@ -827,6 +830,165 @@ async function main() {
     }
   });
 
+  historyScenarios = true;
+  await step("browser Back flushes debounced edits and preserves Forward history", async () => {
+    await page.goto(origin + "/");
+    await page.locator(`a[href="/edit/${draftId}"]`).first().click();
+    await page.getByLabel("글 제목").waitFor();
+    const historyLength = await page.evaluate(() => history.length);
+    const title = "브라우저 뒤로가기 직전 제목";
+    const body = "브라우저 뒤로가기 직전에 입력한 본문입니다.";
+    await page.getByLabel("글 제목").fill(title);
+    await page.getByLabel("본문 Markdown").fill(body);
+    await page.getByLabel("태그", { exact: true }).fill("브라우저,보존");
+    await page.evaluate(() => history.back());
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/");
+    const saved = await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json());
+    assert.equal(saved.title, title);
+    assert.equal(saved.body_md, body);
+    assert.equal(saved.tags, "브라우저,보존");
+    assert.equal(await page.evaluate(() => history.length), historyLength, "guard added a history entry");
+    await page.evaluate(() => history.forward());
+    await page.getByLabel("글 제목").waitFor();
+    assert.equal(await page.getByLabel("글 제목").inputValue(), title);
+    assert.equal(await page.evaluate(() => history.length), historyLength);
+  });
+
+  await step("browser Back waits for an in-flight save and newer edits", async () => {
+    await page.getByLabel("글 제목").fill("브라우저 이동 전 먼저 저장할 제목");
+    await waitForSave(page, "자동 저장 중");
+    const title = "브라우저 이동 중에도 보존할 최신 제목";
+    await page.getByLabel("글 제목").fill(title);
+    await page.evaluate(() => history.back());
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
+    await page.evaluate(() => history.forward());
+    await page.getByLabel("글 제목").waitFor();
+  });
+
+  await step("browser Back after reloading the editor still saves before leaving", async () => {
+    await page.reload();
+    await page.getByLabel("글 제목").waitFor();
+    const title = "새로고침 뒤의 뒤로가기도 저장";
+    await page.getByLabel("글 제목").fill(title);
+    await page.evaluate(() => history.back());
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
+    await page.evaluate(() => history.forward());
+    await page.getByLabel("글 제목").waitFor();
+  });
+
+  await step("failed saves keep browser Back on the editor and allow retry", async () => {
+    failSave = true;
+    const title = "브라우저 저장 실패에도 유지할 제목";
+    await page.getByLabel("글 제목").fill(title);
+    await page.evaluate(() => history.back());
+    await page.getByRole("alert").filter({ hasText: "smoke_save_failed" }).waitFor();
+    assert.equal(new URL(page.url()).pathname, `/edit/${draftId}`);
+    assert.equal(await page.getByLabel("글 제목").inputValue(), title);
+    failSave = false;
+    await page.getByRole("button", { name: "저장", exact: true }).click();
+    await waitForSave(page, "저장됨");
+    await page.evaluate(() => history.back());
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/");
+    await page.evaluate(() => history.forward());
+    await page.getByLabel("글 제목").waitFor();
+  });
+
+  await step("repeated browser Back during saving does not duplicate writes or lose history", async () => {
+    const title = "뒤로가기를 반복해도 한 번만 저장";
+    await page.getByLabel("글 제목").fill(title);
+    const before = draftPatchRequests;
+    const pending = page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === `/api/drafts/${draftId}`);
+    await page.evaluate(() => history.back());
+    await pending;
+    await page.evaluate(() => history.back());
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/");
+    assert.equal(draftPatchRequests, before + 1);
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
+    await page.evaluate(() => history.forward());
+    await page.getByLabel("글 제목").waitFor();
+  });
+
+  await step("revision conflicts block browser Back without overwriting either version", async () => {
+    const connection = new Database(path.join(dataDir!, "studio.db"));
+    connection.prepare("UPDATE drafts SET title = '다른 편집자의 제목', revision = revision + 1 WHERE id = ?").run(draftId);
+    connection.close();
+    await page.getByLabel("글 제목").fill("충돌해도 유지할 로컬 제목");
+    await page.evaluate(() => history.back());
+    await page.getByRole("alert").filter({ hasText: "다른 저장이 먼저 반영" }).waitFor();
+    assert.equal(new URL(page.url()).pathname, `/edit/${draftId}`);
+    assert.equal(await page.getByLabel("글 제목").inputValue(), "충돌해도 유지할 로컬 제목");
+    const before = draftPatchRequests;
+    await page.evaluate(() => history.back());
+    await delay(200);
+    assert.equal(new URL(page.url()).pathname, `/edit/${draftId}`);
+    assert.equal(draftPatchRequests, before, "conflicted navigation retried a stale write");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, "다른 편집자의 제목");
+    page.once("dialog", dialog => { void dialog.accept(); });
+    await page.reload();
+    await page.getByLabel("글 제목").waitFor();
+  });
+
+  await step("multi-entry browser history traversals save without replacing the destination", async () => {
+    await page.goto(origin + "/ops");
+    await page.getByRole("link", { name: "Studio", exact: true }).click();
+    await page.waitForURL(origin + "/");
+    await page.locator(`a[href="/edit/${draftId}"]`).first().click();
+    await page.getByLabel("글 제목").waitFor();
+    const title = "두 단계 뒤로가기 저장";
+    await page.getByLabel("글 제목").fill(title);
+    await page.evaluate(() => history.go(-2));
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/ops");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
+    await page.evaluate(() => history.go(2));
+    await page.getByLabel("글 제목").waitFor();
+    assert.equal(await page.getByLabel("글 제목").inputValue(), title);
+  });
+
+  await step("browser Forward from a dirty editor saves before leaving", async () => {
+    await page.getByRole("button", { name: "뒤로", exact: true }).click();
+    await page.waitForURL(origin + "/");
+    await page.evaluate(() => history.back());
+    await page.getByLabel("글 제목").waitFor();
+    const title = "앞으로가기 직전 편집도 보존";
+    await page.getByLabel("글 제목").fill(title);
+    await page.evaluate(() => history.forward());
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
+  });
+
+  await step("native fragment entries do not corrupt multi-entry traversal distances", async () => {
+    await page.goto(origin + "/");
+    await page.locator(`a[href="/edit/${draftId}"]`).first().click();
+    await page.getByLabel("글 제목").waitFor();
+    await page.evaluate(() => {
+      const anchor = document.createElement("a");
+      anchor.href = "#history-fragment";
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+    });
+    await page.waitForURL(`${origin}/edit/${draftId}#history-fragment`);
+    await page.getByRole("button", { name: "뒤로", exact: true }).click();
+    await page.waitForURL(origin + "/");
+    await page.locator(`a[href="/edit/${draftId}"]`).first().click();
+    await page.getByLabel("글 제목").waitFor();
+    const title = "목차 방문 기록 뒤의 편집 보존";
+    await page.getByLabel("글 제목").fill(title);
+    await page.evaluate(() => history.go(-4));
+    await page.getByLabel("글 제목").waitFor({ state: "detached" });
+    await page.waitForURL(origin + "/");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
+  });
+
   await step("route not-found boundaries", async () => {
     await page.goto(`${origin}/edit/999999999`);
     await page.getByRole("heading", { name: "초안을 찾을 수 없습니다" }).waitFor();
@@ -836,7 +998,7 @@ async function main() {
   });
 
   assert.deepEqual(networkViolations, [], `requests escaped isolated server/mocks: ${networkViolations.join(", ")}`);
-  console.log("Browser smoke test passed.");
+  console.log(process.argv.includes("--history-only") ? "History browser smoke test passed." : "Browser smoke test passed.");
 }
 
 async function seedDatabase(directory: string): Promise<number> {
@@ -986,6 +1148,7 @@ async function poll(check: () => boolean | Promise<boolean>, message: string) {
 }
 
 async function step(name: string, action: () => Promise<void>) {
+  if (process.argv.includes("--history-only") && !historyScenarios) return;
   await action();
   console.log(`ok - ${name}`);
 }

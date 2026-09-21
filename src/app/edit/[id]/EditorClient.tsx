@@ -24,6 +24,7 @@ import { parseSSE } from "@/lib/sse";
 import { type LinkCandidate } from "@/lib/content-analysis";
 import { buildPublishPreviewHtml, publishHardBlocks, publishPlanChecks, type PublishPlanCheck } from "@/lib/publish-plan";
 import { fetchJson, poll } from "@/lib/client-api";
+import { registerHistorySaveGuard } from "@/lib/history-save-guard";
 
 interface DraftFull {
   id: number;
@@ -350,6 +351,24 @@ export function EditorClient({ id }: { id: string }) {
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [saveStatus]);
+
+  const saveBeforeHistoryNavigation = useEffectEvent(async () => {
+    setLeaving(true);
+    try {
+      return await saveLatest();
+    } finally {
+      setLeaving(false);
+    }
+  });
+
+  useEffect(() => registerHistorySaveGuard({
+    hasPendingChanges: () => Boolean(loadedRef.current && draftRef.current && (
+      saveInFlightRef.current ||
+      serializeDraft(draftRef.current) !== lastSavedContentRef.current ||
+      saveStatusRef.current === "error" || saveStatusRef.current === "conflict"
+    )),
+    save: () => saveBeforeHistoryNavigation(),
+  }), [id]);
 
   async function persistDraft(payload: DraftFull, autoSave: boolean, snapshot: boolean) {
     if (saveInFlightRef.current) {

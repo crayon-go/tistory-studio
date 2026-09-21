@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { listDbBackups, restoreDbBackup } from "@/lib/backups";
+import { BackupRestoreConflictError, listDbBackups, restoreDbBackup } from "@/lib/backups";
 import { db } from "@/lib/db";
 import { apiError, firstUnknownField, readJsonObject } from "@/lib/api-validation";
 import { readWorkerRuntimeStatus } from "@/lib/runtime-status";
@@ -28,6 +28,9 @@ export async function POST(req: Request) {
     const result = await restoreDbBackup(parsed.value.name);
     return NextResponse.json({ ok: true, ...result, backups: listDbBackups() });
   } catch (error) {
+    if (error instanceof BackupRestoreConflictError) {
+      return apiError(409, "restore_effect_conflict", error.message);
+    }
     return apiError(400, "restore_failed", error instanceof Error ? error.message : String(error));
   }
 }

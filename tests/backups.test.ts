@@ -24,7 +24,7 @@ before(async () => {
 beforeEach(() => {
   fs.rmSync(configuredBackupDir, { recursive: true, force: true });
   fs.rmSync(path.join(tmpDir, "runtime"), { recursive: true, force: true });
-  dbMod.db().exec("DELETE FROM rewrite_apply_attempts; DELETE FROM publish_job_items; DELETE FROM jobs; DELETE FROM topics;");
+  dbMod.db().exec("DELETE FROM rewrite_apply_attempts; DELETE FROM publish_job_items; DELETE FROM jobs; DELETE FROM topics; DELETE FROM content_refresh_tasks; DELETE FROM content_refresh_history; DELETE FROM internal_backlinks; DELETE FROM harvest_monetized;");
 });
 
 after(() => {
@@ -91,7 +91,7 @@ describe("database backups", () => {
       VALUES (?, 'https://example.test/1', 1, 1, 'snapshot', 'submitting', 'old-token')`).run(rewrite.id);
     const backup = await backups.createDbBackup("manual", new Date("2026-07-11T04:00:00.000Z"));
     const original = fs.readFileSync(backup.path);
-    conn.exec("UPDATE jobs SET status = 'succeeded'; UPDATE publish_job_items SET status = 'scheduled'; UPDATE rewrite_apply_attempts SET state = 'applied';");
+    conn.exec("UPDATE jobs SET status = 'succeeded';");
 
     await backups.restoreDbBackup(backup.name);
 
@@ -104,6 +104,114 @@ describe("database backups", () => {
     assert.deepEqual(dbMod.db().prepare("SELECT state FROM rewrite_apply_attempts").get(), { state: "uncertain" });
     assert.equal(jobs.claimJob({ owner: "restored-worker", types: ["publish.run", "rewrite.apply"], nowMs: Date.now() + 86_400_000 }), null);
     assert.equal((dbMod.db().prepare("SELECT COUNT(*) n FROM job_resource_leases").get() as { n: number }).n, 0);
+  });
+
+  for (const [label, change] of [
+    ["draft sequence without any post", "UPDATE drafts SET tistory_draft_sequence = 170"],
+    ["saved draft item without any post", "UPDATE publish_job_items SET mode = 'draft', status = 'scheduled'"],
+    ["uncertain draft submission", "UPDATE publish_job_items SET mode = 'draft', status = 'uncertain'"],
+    ["legacy post without an item fence", "INSERT INTO posts (draft_id, tistory_url) SELECT id, 'https://example.test/170' FROM drafts"],
+    ["cleared absence resolution", "UPDATE publish_job_items SET status = 'cancelled', resolution_outcome = 'confirmed_absent', resolution_note = 'checked remotely', cleared_at = datetime('now')"],
+    ["detached rewrite submission", "INSERT INTO rewrite_apply_attempts (page, post_id, suggestion_revision, suggested_title, state, submission_token) VALUES ('https://example.test/170', 170, 1, 'updated', 'submitting', 'token')"],
+    ["legacy rewrite history", "INSERT INTO content_refresh_history (page, completed_count, last_completed_at) VALUES ('https://example.test/170', 1, datetime('now'))"],
+    ["legacy applied rewrite task", "INSERT INTO content_refresh_tasks (page, applied_at, apply_result) VALUES ('https://example.test/170', datetime('now'), '{}')"],
+    ["legacy topic post history", "UPDATE topics SET has_post_history = 1"],
+    ["backlink result", "INSERT INTO internal_backlinks (source_url, target_url, status) VALUES ('https://example.test/1', 'https://example.test/170', 'done')"],
+    ["ad correction history", "INSERT INTO harvest_monetized (page, post_id, ads_inserted) VALUES ('https://example.test/170', '170', 2)"],
+  ]) {
+    it(`rejects losing a post-backup ${label} without changing either database`, async () => {
+      const conn = seedRestoreDraft();
+      const backup = await backups.createDbBackup();
+      const source = fs.readFileSync(backup.path);
+      conn.exec(change);
+      const before = conn.serialize();
+
+      await assert.rejects(backups.restoreDbBackup(backup.name), backups.BackupRestoreConflictError);
+
+      assert.equal(dbMod.db(), conn, "live connection must not be replaced");
+      assert.deepEqual(conn.serialize(), before);
+      assert.deepEqual(fs.readFileSync(backup.path), source);
+      assert.equal(backups.listDbBackups().filter(row => row.kind === "pre-restore").length, 0);
+      assert.equal(fs.readdirSync(tmpDir).some(name => name.startsWith(".restore-")), false);
+    });
+  }
+
+  for (const [label, initial, change] of [
+    ["handoff", "UPDATE publish_job_items SET mode = 'draft', status = 'scheduled'", "UPDATE publish_job_items SET handoff_at = datetime('now')"],
+    ["rewrite completion", "INSERT INTO rewrite_apply_attempts (page, post_id, suggestion_revision, suggested_title, state) VALUES ('https://example.test/170', 170, 1, 'updated', 'prepared')", "UPDATE rewrite_apply_attempts SET state = 'applied', applied_at = datetime('now')"],
+    ["post cancellation", "INSERT INTO posts (draft_id, tistory_url) SELECT id, 'https://example.test/170' FROM drafts", "UPDATE posts SET cancelled_at = datetime('now')"],
+    ["legacy schedule confirmation", "INSERT INTO posts (draft_id, tistory_url) SELECT id, 'https://example.test/170' FROM drafts", "UPDATE posts SET scheduled_verified = 1, schedule_verification_detail = 'confirmed remotely'"],
+  ]) {
+    it(`rejects rolling back an existing record's ${label}`, async () => {
+      const conn = seedRestoreDraft();
+      conn.exec(initial);
+      const backup = await backups.createDbBackup();
+      conn.exec(change);
+      const before = conn.serialize();
+      await assert.rejects(backups.restoreDbBackup(backup.name), backups.BackupRestoreConflictError);
+      assert.deepEqual(conn.serialize(), before);
+    });
+  }
+
+  it("allows local edits and display cleanup when remote-effect evidence is unchanged", async () => {
+    const conn = seedRestoreDraft();
+    conn.exec("UPDATE publish_job_items SET mode = 'draft', status = 'scheduled'; UPDATE drafts SET tistory_draft_sequence = 170;");
+    const backup = await backups.createDbBackup();
+    conn.exec("UPDATE drafts SET title = 'edited locally', body_md = 'new body'; UPDATE publish_job_items SET cleared_at = datetime('now'), progress = 100; INSERT INTO topics (title, category) VALUES ('local only', 'AI');");
+    dbMod.setSetting("restore-test-local-setting", "changed");
+
+    await backups.restoreDbBackup(backup.name);
+
+    assert.deepEqual(dbMod.db().prepare("SELECT title, tistory_draft_sequence FROM drafts").get(), { title: "snapshot", tistory_draft_sequence: 170 });
+    assert.equal((dbMod.db().prepare("SELECT COUNT(*) n FROM topics").get() as { n: number }).n, 1);
+    assert.equal(backups.listDbBackups().filter(row => row.kind === "pre-restore").length, 1);
+  });
+
+  it("rechecks effects recorded while the asynchronous safety backup is being created", async (t) => {
+    const conn = seedRestoreDraft();
+    const backup = await backups.createDbBackup();
+    const originalBackup = conn.backup.bind(conn);
+    t.mock.method(conn, "backup", async (...args: Parameters<typeof conn.backup>) => {
+      const result = await originalBackup(...args);
+      conn.exec("UPDATE drafts SET tistory_draft_sequence = 171");
+      return result;
+    });
+
+    await assert.rejects(backups.restoreDbBackup(backup.name), backups.BackupRestoreConflictError);
+
+    assert.equal(dbMod.db(), conn);
+    assert.deepEqual(conn.prepare("SELECT tistory_draft_sequence FROM drafts").get(), { tistory_draft_sequence: 171 });
+    assert.equal(backups.listDbBackups().filter(row => row.kind === "pre-restore").length, 1);
+    assert.equal(fs.readdirSync(tmpDir).some(name => name.startsWith(".restore-")), false);
+  });
+
+  it("normalizes a legacy post timestamp filled by candidate migration", async () => {
+    const conn = seedRestoreDraft();
+    conn.exec("INSERT INTO posts (draft_id, tistory_url, created_at, published_at) SELECT id, 'https://example.test/170', NULL, '2026-09-21T00:00:00Z' FROM drafts");
+    const backup = await backups.createDbBackup();
+    const original = fs.readFileSync(backup.path);
+
+    await backups.restoreDbBackup(backup.name);
+
+    assert.deepEqual(fs.readFileSync(backup.path), original);
+    assert.deepEqual(dbMod.db().prepare("SELECT created_at, published_at FROM posts").get(), {
+      created_at: "2026-09-21T00:00:00Z", published_at: "2026-09-21T00:00:00Z",
+    });
+  });
+
+  it("allows local task deletion without treating a detached applied attempt as a new effect", async () => {
+    const conn = seedRestoreDraft();
+    const task = conn.prepare("INSERT INTO content_refresh_tasks (page, applied_at) VALUES ('https://example.test/170', datetime('now'))").run().lastInsertRowid;
+    conn.prepare(`INSERT INTO rewrite_apply_attempts
+      (task_id, page, post_id, suggestion_revision, suggested_title, state, applied_at)
+      VALUES (?, 'https://example.test/170', 170, 1, 'updated', 'applied', datetime('now'))`).run(task);
+    const backup = await backups.createDbBackup();
+    conn.exec("DELETE FROM content_refresh_tasks");
+    assert.deepEqual(conn.prepare("SELECT task_id FROM rewrite_apply_attempts").get(), { task_id: null });
+
+    await backups.restoreDbBackup(backup.name);
+
+    assert.deepEqual(dbMod.db().prepare("SELECT task_id, state FROM rewrite_apply_attempts").get(), { task_id: Number(task), state: "applied" });
   });
 
   it("retains 14 daily and 8 older weekly representatives", () => {
@@ -164,6 +272,17 @@ describe("database backups", () => {
     assert.equal(backups.listDbBackups().filter((item) => item.kind === "automatic").length, 1);
   });
 });
+
+function seedRestoreDraft() {
+  const conn = dbMod.db();
+  const job = conn.prepare("INSERT INTO jobs (type, status) VALUES ('publish.run', 'succeeded')").run().lastInsertRowid;
+  const topic = conn.prepare("INSERT INTO topics (title, category, status) VALUES ('snapshot', 'AI', 'ready')").run().lastInsertRowid;
+  const draft = conn.prepare("INSERT INTO drafts (topic_id, title) VALUES (?, 'snapshot')").run(topic).lastInsertRowid;
+  conn.prepare(`INSERT INTO publish_job_items
+    (job_id, position, draft_id, topic_id, title, category, scheduled_at, payload, status)
+    VALUES (?, 0, ?, ?, 'snapshot', 'AI', datetime('now'), '{}', 'pending')`).run(job, draft, topic);
+  return conn;
+}
 
 describe("local operations status", () => {
   it("writes atomic worker heartbeats and records graceful stop", () => {

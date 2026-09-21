@@ -309,4 +309,26 @@ describe("ops API routes", () => {
     assert.equal(body.operations.backup.directory, path.join(tmpDir, "backups"));
     assert.ok(body.operations.storage.breakdown.databaseBytes > 0);
   });
+
+  it("returns a restore conflict for newer remote effects while backup verification still succeeds", async () => {
+    const conn = dbMod.db();
+    const topic = conn.prepare("INSERT INTO topics (title, category) VALUES ('snapshot', 'AI')").run().lastInsertRowid;
+    conn.prepare("INSERT INTO drafts (topic_id, title) VALUES (?, 'snapshot')").run(topic);
+    const backup = await backupsLib.createDbBackup();
+    conn.exec("UPDATE drafts SET tistory_draft_sequence = 170");
+    const before = conn.serialize();
+    const request = (action: string) => new Request(`http://localhost/api/ops/backups/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: backup.name }),
+    });
+
+    assert.equal((await backupVerifyRoute.POST(request("verify"))).status, 200);
+    const res = await backupRestoreRoute.POST(request("restore"));
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.error, "restore_effect_conflict");
+    assert.match(body.message, /현재 DB/);
+    assert.deepEqual(conn.serialize(), before);
+  });
 });

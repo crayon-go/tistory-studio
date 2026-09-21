@@ -120,6 +120,7 @@ TISTORY_HEADFUL=1 TISTORY_SLOWMO=0 npm run studio   # 표시하되 지연 없음
 | `npm run verify:traces` | 빌드 목록에 로컬 데이터·자격 파일·과거 산출물이 섞이지 않았는지 검사 |
 | `npm run verify:e2e` | 전체 검증 + 에디터 브라우저 스모크 테스트 |
 | `npm run test:e2e` | 임시 DB와 전용 로컬 Next 서버로 에디터 브라우저 스모크 테스트 |
+| `npm run test:e2e -- --history-only` | 같은 격리 환경에서 뒤로·앞으로가기 저장 보호와 경계 화면만 검증 |
 | `npm run seed` | 초기 토픽 시드 |
 | `npm run tistory:login` | 티스토리 로그인 세션 저장 (1회) |
 | `npm run tistory:inspect` | 티스토리 에디터 DOM 구조 덤프 (셀렉터 디버깅) |
