@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { clampNumber } from "@/lib/utils";
 import { hasUnresolvedRewriteForPost } from "@/lib/rewrite-jobs";
+import { rewritePostIdFromUrl } from "@/lib/post-edit-rewrite";
 
 interface RefreshTaskInput {
   page?: string;
@@ -128,9 +129,9 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as RefreshTaskInput;
-  const page = (body.page ?? "").trim();
-  if (!/^https?:\/\//.test(page)) {
-    return NextResponse.json({ error: "유효한 page URL이 필요합니다." }, { status: 400 });
+  const page = typeof body?.page === "string" ? body.page.trim() : "";
+  if (rewritePostIdFromUrl(page) === null) {
+    return NextResponse.json({ error: "Rewrite target must be an article on the configured TISTORY_BLOG_URL." }, { status: 400 });
   }
 
   const clicks = Math.max(0, Math.floor(Number(body.clicks ?? 0)));

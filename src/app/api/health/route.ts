@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { isAuthorized as gscIsAuthorized, oauthClient } from "@/lib/gsc";
 import { google } from "googleapis";
 import { anthropic, DRAFT_MODEL_ID } from "@/lib/anthropic";
+import { runModelRequest } from "@/lib/model-request";
 import fs from "node:fs";
 import path from "node:path";
 import { dataDir } from "@/lib/db";
@@ -40,7 +41,7 @@ async function timed<T>(fn: () => Promise<T>): Promise<{ ok: true; value: T; ms:
   }
 }
 
-async function checkBedrock(): Promise<ServiceHealth> {
+async function checkBedrock(signal: AbortSignal): Promise<ServiceHealth> {
   const region = process.env.BEDROCK_REGION ?? process.env.AWS_REGION;
   const apiKey = process.env.AWS_BEARER_TOKEN_BEDROCK ?? process.env.BEDROCK_API_KEY;
   if (!apiKey) {
@@ -58,17 +59,15 @@ async function checkBedrock(): Promise<ServiceHealth> {
   // thinking은 명시적으로 끈다. Opus 5는 기본 ON이고 max_tokens가 추론+응답을 함께 캡하므로,
   // 1토큰으로는 추론만 하다 잘려 키 검증에 불필요한 지연·비용이 붙는다.
   // (effort는 지정하지 않는다 — thinking을 끈 상태에서 xhigh·max는 400)
-  const result = await timed(async () => {
-    return await anthropic().messages.create(
-      {
-        model: DRAFT_MODEL_ID,
-        max_tokens: 1,
-        thinking: { type: "disabled" },
-        messages: [{ role: "user", content: "ping" }],
-      },
-      { timeout: TIMEOUT }
-    );
-  });
+  const result = await timed(() => runModelRequest((requestSignal) => anthropic().messages.create(
+    {
+      model: DRAFT_MODEL_ID,
+      max_tokens: 1,
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "ping" }],
+    },
+    { timeout: TIMEOUT, signal: requestSignal, maxRetries: 0 }
+  ), { signal, timeoutMs: TIMEOUT, maxRetries: 0 }));
   if (result.ok) {
     return {
       id: "bedrock",
@@ -425,7 +424,7 @@ export async function GET(req: Request) {
   }
 
   const services = await Promise.all([
-    checkBedrock(),
+    checkBedrock(req.signal),
     checkAzureOpenAI(),
     checkGsc(),
     Promise.resolve(checkIndexing()),

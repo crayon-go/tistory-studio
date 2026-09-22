@@ -306,6 +306,7 @@ export function requestJobCancellation(
         )
         .run(nowMs, nowMs, reason, id);
       reconcileTerminatedRewrite(conn, id, reason);
+      reconcileTerminatedDraft(conn, id);
       conn.prepare("DELETE FROM job_resource_leases WHERE job_id = ?").run(id);
       return "cancelled" as const;
     }
@@ -434,6 +435,7 @@ function finishJob(
     .run(status, error, nowMs, id, leaseToken);
   if (result.changes === 1) {
     reconcileTerminatedRewrite(conn, id, error);
+    reconcileTerminatedDraft(conn, id);
     releaseResourceLease(conn, id, leaseToken);
   }
   return result.changes === 1;
@@ -445,6 +447,39 @@ function reconcileTerminatedRewrite(conn: Database.Database, jobId: number, erro
        last_error = COALESCE(last_error, ?), updated_at = datetime('now')
      WHERE job_id = ? AND state = 'submitting'`
   ).run(`Submission outcome is unknown: ${error}`, jobId);
+}
+
+function reconcileTerminatedDraft(conn: Database.Database, jobId: number) {
+  const job = getJobOrThrow(conn, jobId);
+  if (job.type !== "draft" || job.queue_version !== 1) return;
+  let payload;
+  try { payload = JSON.parse(job.payload ?? "null"); } catch { return; }
+  if (!payload || !Number.isSafeInteger(payload.topicId) || payload.topicId <= 0 ||
+      job.idempotency_key !== `draft:${payload.topicId}`) return;
+  const expected = payload.expectedDraft;
+  if (expected !== null) {
+    if (!expected || !Number.isSafeInteger(expected.id) || expected.id <= 0 ||
+        !Number.isSafeInteger(expected.revision) || expected.revision < 0) return;
+    const draft = conn.prepare("SELECT topic_id, revision FROM drafts WHERE id = ?").get(expected.id) as
+      | { topic_id: number; revision: number } | undefined;
+    if (draft && (draft.topic_id !== payload.topicId || draft.revision < expected.revision)) return;
+  }
+  // A newer generation owns the topic, even if it has already finished. Other
+  // active jobs for the same topic also win over this interrupted generation.
+  const successor = conn.prepare(
+    `SELECT 1 FROM jobs WHERE queue_version = 1 AND type = 'draft' AND id != ?
+       AND (idempotency_key = ? OR
+         CASE WHEN json_valid(payload) THEN json_extract(payload, '$.topicId') END = ?)
+       AND (id > ? OR status IN ('pending', 'running')) LIMIT 1`
+  ).get(jobId, job.idempotency_key, payload.topicId, jobId);
+  if (successor) return;
+  // Progress can lag the draft commit (or refer to a deleted draft). Never use
+  // it to infer success or rewrite content/revisions; only restore an idle state.
+  conn.prepare(
+    `UPDATE topics SET status = CASE
+       WHEN EXISTS (SELECT 1 FROM drafts WHERE topic_id = topics.id) THEN 'review' ELSE 'queued' END
+     WHERE id = ? AND status IN ('drafting', 'thumbnailing')`
+  ).run(payload.topicId);
 }
 
 function acquireResourceLease(

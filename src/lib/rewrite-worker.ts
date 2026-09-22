@@ -13,6 +13,7 @@ import { generateRewriteSuggestion } from "./rewrite-suggest";
 import { DRAFT_MODEL_ID } from "./anthropic";
 import { editPostTitleAndIntro, TistoryPublishError, type EditPostParams, type EditPostResult } from "./tistory-publish";
 import { recordUsage } from "./usage";
+import { rewritePostIdFromUrl } from "./post-edit-rewrite";
 
 export interface RewriteWorkerDependencies {
   fetchPost: (url: string) => Promise<FetchedPost>;
@@ -43,6 +44,9 @@ export function createRewriteSuggestHandler(deps: RewriteWorkerDependencies = de
       | { id: number; page: string; suggest_job_id: number | null }
       | undefined;
     if (!task) throw new NonRetryableJobError("리라이트 작업을 찾을 수 없습니다.");
+    if (rewritePostIdFromUrl(task.page) === null) {
+      throw new NonRetryableJobError("Rewrite target must be an article on the configured TISTORY_BLOG_URL.");
+    }
     progress(context, { percent: 5, message: "현재 글과 GSC 검색어 조회" });
     const [post, queries] = await Promise.all([
       deps.fetchPost(task.page),
@@ -60,9 +64,11 @@ export function createRewriteSuggestHandler(deps: RewriteWorkerDependencies = de
       queries: queries.map((row) => ({
         query: row.keys[0] ?? "", impressions: row.impressions, clicks: row.clicks, position: row.position,
       })),
-    });
+    }, context.signal);
     active(context);
     const updated = db().transaction(() => {
+      if (!context.heartbeat()) throw new NonRetryableJobError("Rewrite job cancelled or lease lost");
+      active(context);
       const result = db().prepare(
         `UPDATE content_refresh_tasks SET suggested_diagnosis = ?, suggested_title = ?,
            suggested_meta = ?, suggested_intro = ?, suggestion_revision = suggestion_revision + 1,
@@ -94,6 +100,10 @@ export function createRewriteApplyHandler(deps: RewriteWorkerDependencies = defa
       throw new NonRetryableJobError("Submission outcome is unknown; manual confirmation is required.");
     }
     if (attempt.state !== "prepared") throw new NonRetryableJobError(`수정할 수 없는 상태입니다: ${attempt.state}`);
+    const postId = rewritePostIdFromUrl(attempt.page);
+    if (postId === null || postId !== attempt.post_id) {
+      throw new NonRetryableJobError("Rewrite target must be an article on the configured TISTORY_BLOG_URL with a matching post ID.");
+    }
     active(context);
 
     const editController = new AbortController();
@@ -104,7 +114,7 @@ export function createRewriteApplyHandler(deps: RewriteWorkerDependencies = defa
     try {
       progress(context, { percent: 5, message: "티스토리 수정 준비" });
       const result = await deps.edit({
-        postId: attempt.post_id,
+        postId,
         newTitle: attempt.suggested_title,
         newIntro: attempt.suggested_intro,
         signal: editController.signal,
@@ -129,11 +139,16 @@ export function createRewriteApplyHandler(deps: RewriteWorkerDependencies = defa
         markApplyUncertain(attemptId, submissionToken, message, diagnostics);
         throw new NonRetryableJobError(`Submission outcome is unknown: ${message}`);
       }
-      const cancelled = context.job.cancel_requested_at_ms !== null || context.signal.aborted;
+      // Parent shutdown and lease loss also abort the signal. Only a durable
+      // operator request cancels the attempt; shutdown may requeue this job.
       db().prepare(
-        `UPDATE rewrite_apply_attempts SET state = CASE WHEN ? THEN 'cancelled' ELSE 'prepared' END,
-           last_error = ?, diagnostics_dir = ?, updated_at = datetime('now') WHERE id = ? AND state = 'prepared'`
-      ).run(cancelled ? 1 : 0, message, diagnostics, attemptId);
+        `UPDATE rewrite_apply_attempts SET state = CASE WHEN
+           (SELECT cancel_requested_at_ms FROM jobs WHERE id = job_id) IS NOT NULL
+           THEN 'cancelled' ELSE 'prepared' END,
+           last_error = ?, diagnostics_dir = ?, updated_at = datetime('now')
+         WHERE id = ? AND job_id = ? AND state = 'prepared'
+           AND EXISTS (SELECT 1 FROM jobs WHERE id = job_id AND status = 'running' AND lease_token = ?)`
+      ).run(message, diagnostics, attemptId, context.job.id, context.job.lease_token);
       throw error;
     } finally {
       context.signal.removeEventListener("abort", interrupt);

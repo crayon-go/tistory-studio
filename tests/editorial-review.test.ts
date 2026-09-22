@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { CONTENT_POLICY_VERSION, type ContentEvidenceBundle } from "../src/lib/content-policy";
 import { editorialModelSelection, runEditorialReview } from "../src/lib/editorial-review";
-import { parseEditorialEvaluation } from "../src/lib/editorial-policy";
+import { normalizeEditorialEvaluation, parseEditorialEvaluation } from "../src/lib/editorial-policy";
 
 const evidence: ContentEvidenceBundle = { policyVersion: CONTENT_POLICY_VERSION, collectedAt: "2026-07-12", entries: [] };
 const scores = { taskCompletion: 4, factualDiscipline: 4, titleAlignment: 4, nonDeveloperFit: 4, naturalness: 4, structure: 4 };
@@ -45,6 +45,61 @@ function deps(first: string, patches: unknown[], second = pass) {
 }
 
 describe("independent editorial review", () => {
+  it("keeps critical collection failures in baseline, patch-trial, and final audits", async () => {
+    const input = context("도구 선택 기준 안내", "선택 기준을 확인합니다.");
+    const collectionErrors = ["https://docs.example.invalid/policy missing critical selector: #account-limits"];
+    let sequence = 0;
+    const result = await runEditorialReview({ ...input, context: { ...input.context, collectionErrors } }, {
+      evaluate: async ({ context }) => {
+        assert.ok(context.deterministicAudit.findings.some((finding) => finding.code === "critical_official_evidence_incomplete" && finding.level === "block"));
+        return ++sequence === 1 ? evaluation("REPAIRABLE", [], 0.9) : pass;
+      },
+      repair: async () => '<patches>[{"operation":"replace_text","target":"선택 기준을 확인합니다.","replacement":"상황에 맞는 선택 기준을 확인합니다."}]</patches>',
+    });
+    assert.equal(result.repair?.outcome, "applied");
+    assert.ok(result.repair.deterministicAudit.findings.some((finding) => finding.code === "critical_official_evidence_incomplete"));
+    assert.equal(result.final.verdict, "RESEARCH_REQUIRED");
+    assert.equal(sequence, 2);
+  });
+
+  it("keeps fresh collection-error audit in a malformed repair receipt", async () => {
+    const input = context("도구 선택 기준 안내", "선택 기준을 확인합니다.");
+    const collectionErrors = ["https://docs.example.invalid/policy critical selector exceeds excerpt budget (100): #account-limits"];
+    let sequence = 0;
+    const result = await runEditorialReview({ ...input, context: { ...input.context, collectionErrors } }, {
+      evaluate: async () => ++sequence === 1 ? evaluation("REPAIRABLE", [], 0.9) : pass,
+      repair: async () => "not patches",
+    });
+    assert.equal(result.repair?.outcome, "malformed");
+    assert.ok(result.repair.deterministicAudit.findings.some((finding) => finding.code === "critical_official_evidence_incomplete"));
+    assert.equal(result.final.verdict, "RESEARCH_REQUIRED");
+  });
+
+  it("rejects contradictory PASS with normalized blocking findings without inventing a score threshold", async () => {
+    for (const severity of ["block", "blocking", "critical", "high"]) {
+      const result = await runEditorialReview(context("도구 사용 기준 안내", "도구 사용 기준을 설명합니다."), {
+        evaluate: async () => evaluation("PASS", [{ code: "verification_incomplete", severity, detail: "Missing verification" }], 0.95),
+        repair: async () => { throw new Error("contradictory PASS must not enter repair"); },
+      });
+      assert.equal(result.final.verdict, "RESEARCH_REQUIRED");
+      assert.match(result.final.validationError ?? "", /contradicts blocking/);
+      assert.equal(result.final.findings[0].detail, "Missing verification");
+    }
+    const lowScores = { ...scores, taskCompletion: 1, factualDiscipline: 2 };
+    const parsed = parseEditorialEvaluation(`<evaluation>${JSON.stringify({ scores: lowScores, findings: [], verdict: "PASS", confidence: 0.9 })}</evaluation>`);
+    assert.equal(normalizeEditorialEvaluation(parsed).verdict, "PASS");
+  });
+
+  it("rejects contradictory PASS after repair too", async () => {
+    const fake = deps(evaluation("REPAIRABLE", [{ code: "generic_conclusion", severity: "warn", detail: "Revise ending" }], 0.9), [
+      { operation: "replace_text", target: "선택 기준을 확인합니다.", replacement: "상황에 맞는 선택 기준을 확인합니다." },
+    ], evaluation("PASS", [{ code: "verification_incomplete", severity: "block", detail: "Still incomplete" }], 0.9));
+    const result = await runEditorialReview(context("도구 선택 기준 안내", "선택 기준을 확인합니다."), fake.dependencies);
+    assert.equal(result.repair?.outcome, "applied");
+    assert.equal(result.final.verdict, "RESEARCH_REQUIRED");
+    assert.match(result.final.validationError ?? "", /contradicts blocking/);
+  });
+
   it("rejects a malformed table patch without discarding an independent safe prose correction", async () => {
     const initial = evaluation("REPAIRABLE", [{ code: "cause_overstated", severity: "block", detail: "원인 단정" }], 0.9);
     const fake = deps(initial, [
@@ -211,8 +266,44 @@ describe("editorial model selection", () => {
     else process.env.EDITORIAL_REVIEW_MODEL_ID = original;
   });
 
-  it("records a separately configured reviewer model", () => {
+  it("does not mistake an arbitrary reviewer identifier for verified independence", () => {
     process.env.EDITORIAL_REVIEW_MODEL_ID = "independent-reviewer";
-    assert.deepEqual(editorialModelSelection(), { modelId: "independent-reviewer", independenceMode: "independent_model" });
+    assert.deepEqual(editorialModelSelection(), {
+      modelId: "independent-reviewer", independenceMode: "same_model_fresh_context",
+      modelIdentity: { status: "unverified", generationModelId: null, reviewModelId: "independent-reviewer" },
+    });
+  });
+
+  it("compares actual generation identity, not the current generation default", () => {
+    process.env.EDITORIAL_REVIEW_MODEL_ID = "global.anthropic.claude-sonnet-4-6";
+    const same = editorialModelSelection("us.anthropic.claude-sonnet-4-6");
+    assert.equal(same.independenceMode, "same_model_fresh_context");
+    assert.equal(same.modelIdentity.status, "same_model");
+    const different = editorialModelSelection("global.anthropic.claude-opus-5");
+    assert.equal(different.independenceMode, "independent_model");
+    assert.equal(different.modelIdentity.status, "different_model");
+    assert.equal(editorialModelSelection().modelIdentity.status, "unverified");
+  });
+
+  it("keeps unequal opaque Bedrock profiles and unresolved aliases unverified", () => {
+    const opaque = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/";
+    for (const [generator, reviewer] of [
+      [`${opaque}generator`, `${opaque}reviewer`],
+      [`${opaque}same`, `${opaque}same`],
+      [`${opaque}generator`, "global.anthropic.claude-opus-5"],
+      ["global.anthropic.claude-sonnet-4-6", "global.anthropic.claude-sonnet-4-6-20260217-v1:0"],
+    ]) {
+      const selection = editorialModelSelection(generator, reviewer);
+      assert.equal(selection.independenceMode, "same_model_fresh_context");
+      assert.equal(selection.modelIdentity.status, "unverified");
+    }
+  });
+
+  it("recognizes named foundation model ARNs and regional system profiles", () => {
+    const selection = editorialModelSelection(
+      "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6",
+      "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-opus-5"
+    );
+    assert.equal(selection.independenceMode, "independent_model");
   });
 });

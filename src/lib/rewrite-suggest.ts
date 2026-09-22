@@ -1,4 +1,5 @@
-import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "./anthropic";
+import { anthropic, completedModelText, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "./anthropic";
+import { runModelRequest } from "./model-request";
 import { pickXmlTag } from "./llm-output";
 import { CONTENT_POLICY } from "./content-policy";
 
@@ -68,32 +69,37 @@ function buildUserPrompt(input: RewriteSuggestInput): string {
 }
 
 export async function generateRewriteSuggestion(
-  input: RewriteSuggestInput
+  input: RewriteSuggestInput,
+  signal?: AbortSignal
 ): Promise<RewriteSuggestion> {
-  const message = await anthropic().messages.create({
-    model: DRAFT_MODEL_ID,
-    max_tokens: 2000,
-    output_config: DRAFT_OUTPUT_CONFIG,
-    system: SYSTEM_PROMPT,
-    messages: [{ role: "user", content: buildUserPrompt(input) }],
-  });
-
-  const textBlock = message.content.find((b) => b.type === "text");
-  const text = textBlock && textBlock.type === "text" ? textBlock.text : "";
-
-  const title = pickXmlTag(text, "title");
-  if (!title) {
-    throw new Error(`개선안 생성 실패 — 제목 태그 없음. 응답 앞부분: ${text.slice(0, 200)}`);
-  }
-
-  return {
-    diagnosis: pickXmlTag(text, "diagnosis"),
-    title,
-    meta: pickXmlTag(text, "meta"),
-    intro: pickXmlTag(text, "intro"),
-    usage: {
-      inputTokens: message.usage.input_tokens,
-      outputTokens: message.usage.output_tokens,
-    },
-  };
+  const suggestion = await runModelRequest(async (requestSignal) => {
+    const message = await anthropic().messages.create({
+      model: DRAFT_MODEL_ID,
+      max_tokens: 2000,
+      output_config: DRAFT_OUTPUT_CONFIG,
+      system: SYSTEM_PROMPT,
+      messages: [{ role: "user", content: buildUserPrompt(input) }],
+    }, { signal: requestSignal, maxRetries: 0 });
+    requestSignal.throwIfAborted();
+    const text = completedModelText(message);
+    const title = pickXmlTag(text, "title");
+    const diagnosis = pickXmlTag(text, "diagnosis");
+    const meta = pickXmlTag(text, "meta");
+    const intro = pickXmlTag(text, "intro");
+    if (!title || !diagnosis || !meta || !intro) {
+      throw new Error("Malformed rewrite response: required XML fields missing or empty");
+    }
+    return {
+      diagnosis,
+      title,
+      meta,
+      intro,
+      usage: {
+        inputTokens: message.usage.input_tokens,
+        outputTokens: message.usage.output_tokens,
+      },
+    };
+  }, { signal, timeoutMs: 120_000 });
+  signal?.throwIfAborted();
+  return suggestion;
 }

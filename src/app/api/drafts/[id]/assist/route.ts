@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "@/lib/anthropic";
+import { anthropic, completedModelText, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "@/lib/anthropic";
+import { runModelRequest } from "@/lib/model-request";
 import { pickXmlTag } from "@/lib/llm-output";
 
 export const maxDuration = 120;
@@ -26,21 +27,25 @@ export async function POST(req: Request) {
     .join("\n");
 
   try {
-    const message = await anthropic().messages.create({
-      model: DRAFT_MODEL_ID,
-      max_tokens: 3000,
-      output_config: DRAFT_OUTPUT_CONFIG,
-      system: "당신은 한국어 테크 블로그 편집자입니다. 과장 없이 명료하고 친근한 '~합니다'체로 씁니다.",
-      messages: [{ role: "user", content: prompt }],
-    });
-    const block = message.content.find((item) => item.type === "text");
-    if (!block || block.type !== "text") throw new Error("응답 텍스트 없음");
-    const result = pickXmlTag(block.text, "result") || block.text.trim();
+    const result = await runModelRequest(async (signal) => {
+      const message = await anthropic().messages.create({
+        model: DRAFT_MODEL_ID,
+        max_tokens: 3000,
+        output_config: DRAFT_OUTPUT_CONFIG,
+        system: "당신은 한국어 테크 블로그 편집자입니다. 과장 없이 명료하고 친근한 '~합니다'체로 씁니다.",
+        messages: [{ role: "user", content: prompt }],
+      }, { signal, maxRetries: 0 });
+      signal.throwIfAborted();
+      const result = pickXmlTag(completedModelText(message), "result");
+      if (!result) throw new Error("Malformed assist response: result tag missing or empty");
+      return result;
+    }, { signal: req.signal, timeoutMs: 110_000 });
+    req.signal.throwIfAborted();
     return NextResponse.json({ result });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : String(err) },
-      { status: 500 }
+      { status: req.signal.aborted ? 499 : err instanceof DOMException && err.name === "TimeoutError" ? 504 : 500 }
     );
   }
 }

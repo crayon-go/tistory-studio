@@ -130,6 +130,7 @@ async function handlePublishJob(
     context.signal.addEventListener("abort", interruptUpload, { once: true });
 
     try {
+      assertNoRemoteDraft(conn, item.draft_id);
       await verifyThumbnailSnapshot(snapshot.thumbnailPath, snapshot.thumbnailHash);
       // 본문 삽화는 계획 이후 파일이 바뀌었으면 그 장만 뺀다 — 대표 이미지가
       // 유효한 이상 삽화 문제로 발행을 실패시킬 이유가 없다.
@@ -310,6 +311,7 @@ function createSubmissionFence(
   item: PublishWorkerItem
 ): number | null {
   return conn.transaction(() => {
+    assertNoRemoteDraft(conn, item.draft_id);
     const current = conn.prepare(
       `SELECT status FROM publish_job_items WHERE id = ? AND job_id = ?`
     ).get(item.id, context.job.id) as { status: PublishItemStatus } | undefined;
@@ -353,6 +355,14 @@ function createSubmissionFence(
     upsertExperimentSnapshot(conn, item.topic_id);
     return postId;
   })();
+}
+
+function assertNoRemoteDraft(conn: Database.Database, draftId: number) {
+  const row = conn.prepare("SELECT tistory_draft_sequence FROM drafts WHERE id = ?").get(draftId) as
+    { tistory_draft_sequence: number | null } | undefined;
+  if (row?.tistory_draft_sequence !== null && row?.tistory_draft_sequence !== undefined) {
+    throw new NonRetryableJobError("원격 임시저장 번호가 남아 있습니다. 결과를 확인하기 전에는 다시 저장하거나 발행할 수 없습니다.");
+  }
 }
 
 function confirmScheduled(

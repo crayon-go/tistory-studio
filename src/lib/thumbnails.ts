@@ -2,6 +2,7 @@
 // 고정 크기/품질의 JPEG로 최적화하고 기존 블로그 브랜드 워터마크를 적용한다.
 
 import sharp from "sharp";
+import { abortableModelSleep, runModelRequest } from "./model-request";
 import { validateThumbnailBuffer } from "./thumbnail-quality";
 import { blogBrand } from "./brand";
 import { extractArticleSections, getBodyImageSectionIndexes } from "./article-layout";
@@ -42,6 +43,7 @@ export type GeneratedThumbnailCandidate = Omit<ThumbnailCandidate, "url" | "ext"
 export const SLOT_DEFINITIONS = SLOT_DEFAULTS;
 
 const FETCH_TIMEOUT = 30_000;
+const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 // gpt-image-1.5(폴백): 보통 30~60초/장. 안전 여유 2분.
 const AZURE_FALLBACK_TIMEOUT = 120_000;
 // gpt-image-2.5(기본): preview 계열은 큐 폭주 시 5~9분이었음(gpt-image-2 실측). 10분 유지.
@@ -81,6 +83,7 @@ export async function generateOneSlot(
   draft: DraftContext,
   signal?: AbortSignal
 ): Promise<SlotResult> {
+  signal?.throwIfAborted();
   if (!SLOT_DEFINITIONS.some((slot) => slot.key === key)) {
     return { key, status: "failed", error: `unknown slot key: ${key}` };
   }
@@ -89,9 +92,11 @@ export async function generateOneSlot(
   }
   try {
     const candidate = await generateSlotImage(key, draft, signal);
+    signal?.throwIfAborted();
     if (!candidate) return { key, status: "failed", error: "생성 실패" };
     return { key, status: "done", candidate };
   } catch (err) {
+    signal?.throwIfAborted();
     return {
       key,
       status: "failed",
@@ -182,65 +187,109 @@ async function generateAzureImage(
 
   const body = JSON.stringify(baseBody);
 
-  const MAX_ATTEMPTS = version === "2.5" ? 1 : 2;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "api-key": key },
-      body,
-      signal: timeoutSignal(timeoutMs, signal),
-    });
+  return runModelRequest(async (requestSignal) => {
+    const MAX_ATTEMPTS = version === "2.5" ? 1 : 2;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      requestSignal.throwIfAborted();
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "api-key": key },
+        body,
+        signal: requestSignal,
+      });
+      requestSignal.throwIfAborted();
+      if (!res.ok) {
+        void res.body?.cancel().catch(() => {});
+        if (res.status === 429 && attempt < MAX_ATTEMPTS) {
+          await abortableModelSleep(8000, requestSignal);
+          continue;
+        }
+        throw new Error(`HTTP ${res.status}: image generation failed`);
+      }
 
-    if (res.status === 429 && attempt < MAX_ATTEMPTS) {
-      await new Promise((r) => setTimeout(r, 8000));
-      continue;
-    }
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
-    }
+      const data = JSON.parse((await readLimitedBody(res, MAX_IMAGE_BYTES * 1.5, requestSignal)).toString("utf8")) as
+        { data?: { b64_json?: string; url?: string }[] } | null;
+      const item = data?.data?.[0];
+      if (!item) throw new Error("응답에 이미지 데이터 없음");
 
-    const data = (await res.json()) as { data?: { b64_json?: string; url?: string }[] };
-    const item = data.data?.[0];
-    if (!item) throw new Error("응답에 이미지 데이터 없음");
-
-    let pngBuf: Buffer;
-    if (item.b64_json) {
-      pngBuf = Buffer.from(item.b64_json, "base64");
-    } else if (item.url) {
-      const img = await fetch(item.url, { signal: timeoutSignal(FETCH_TIMEOUT, signal) });
-      pngBuf = Buffer.from(await img.arrayBuffer());
-    } else {
-      throw new Error("응답에 b64_json/url 모두 없음");
-    }
-
-    signal?.throwIfAborted();
-    const optimized = await optimizeThumbnailImage(pngBuf);
-    const watermarked = await applyWatermark(optimized);
-    try {
-      const validation = await validateThumbnailBuffer(watermarked);
-
-      return {
-        id: `azure-${version}-${slotKey}-${Math.random().toString(36).slice(2, 8)}`,
-        source: version === "2.5" ? "azure-openai-2.5" : "azure-openai-1.5",
-        modelTag: deployment,
-        buffer: watermarked,
-        ext: "jpg",
-        contentHash: validation.sha256,
-        promptVersion: THUMBNAIL_PROMPT_VERSION,
-        brief,
-        altText: brief.altText,
-        validation,
-      };
-    } catch (error) {
-      if (attempt < MAX_ATTEMPTS) {
-        console.warn(`[thumbnails] ${deployment} 검증 실패, 재시도:`, error);
+      let pngBuf: Buffer;
+      if (typeof item.b64_json === "string" && item.b64_json) {
+        if (item.b64_json.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(item.b64_json)) {
+          throw new Error("Invalid or oversized base64 image payload");
+        }
+        pngBuf = Buffer.from(item.b64_json, "base64");
+      } else if (typeof item.url === "string" && item.url) {
+        const imageUrl = item.url;
+        pngBuf = await runModelRequest(async (downloadSignal) => {
+          const img = await fetch(imageUrl, { signal: downloadSignal });
+          if (!img.ok || !/^image\/(png|jpeg|webp)(?:;|$)/i.test(img.headers.get("content-type") ?? "")) {
+            void img.body?.cancel().catch(() => {});
+            throw new Error(`Invalid image download: HTTP ${img.status} or unsupported content type`);
+          }
+          return readLimitedBody(img, MAX_IMAGE_BYTES, downloadSignal);
+        }, { signal: requestSignal, timeoutMs: FETCH_TIMEOUT, maxRetries: 0 });
+      } else {
+        throw new Error("응답에 b64_json/url 모두 없음");
+      }
+      if (!pngBuf.length || pngBuf.length > MAX_IMAGE_BYTES) throw new Error("Invalid image payload size");
+      requestSignal.throwIfAborted();
+      const optimized = await optimizeThumbnailImage(pngBuf);
+      requestSignal.throwIfAborted();
+      const watermarked = await applyWatermark(optimized);
+      requestSignal.throwIfAborted();
+      try {
+        const validation = await validateThumbnailBuffer(watermarked);
+        requestSignal.throwIfAborted();
+        return {
+          id: `azure-${version}-${slotKey}-${Math.random().toString(36).slice(2, 8)}`,
+          source: version === "2.5" ? "azure-openai-2.5" : "azure-openai-1.5",
+          modelTag: deployment,
+          buffer: watermarked,
+          ext: "jpg",
+          contentHash: validation.sha256,
+          promptVersion: THUMBNAIL_PROMPT_VERSION,
+          brief,
+          altText: brief.altText,
+          validation,
+        };
+      } catch (error) {
+        requestSignal.throwIfAborted();
+        if (attempt >= MAX_ATTEMPTS) throw error;
+        console.warn(`[thumbnails] ${deployment} validation failed, retrying:`, error);
+        await abortableModelSleep(1000, requestSignal);
         continue;
       }
-      throw error;
     }
+    return null;
+  }, { signal, timeoutMs, maxRetries: 0 });
+}
+
+async function readLimitedBody(response: Response, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
+  if (Number(response.headers.get("content-length")) > maxBytes || !response.body) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error("Missing or oversized image response body");
   }
-  return null;
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) throw new Error("Image response body exceeds size limit");
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks, size);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+  }
 }
 
 // =================================
@@ -529,10 +578,4 @@ async function applyWatermark(input: Buffer): Promise<Buffer> {
     console.warn("[thumbnails] 워터마크 실패, 원본 반환:", e);
     return input;
   }
-}
-
-function timeoutSignal(timeoutMs: number, parent?: AbortSignal): AbortSignal {
-  if (!parent) return AbortSignal.timeout(timeoutMs);
-  if (parent.aborted) return parent;
-  return AbortSignal.any([parent, AbortSignal.timeout(timeoutMs)]);
 }

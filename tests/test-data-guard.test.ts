@@ -14,6 +14,7 @@ const root = fs.mkdtempSync(path.join(sandbox, "guard-"));
 const project = process.cwd();
 const databaseModule = path.join(project, "src/lib/db.ts");
 const guardModule = path.join(project, "src/lib/test-data-guard.ts");
+const backupsModule = path.join(project, "src/lib/backups.ts");
 const runner = path.join(project, "scripts/test.mjs");
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -179,6 +180,23 @@ test("development and production guards are no-ops outside test contexts", () =>
   assert.equal(fs.existsSync(f.production), false);
 });
 
+test("backup overrides and symlinks cannot escape a test's data fixture", () => {
+  const f = fixture();
+  fs.mkdirSync(f.data);
+  const outside = path.join(f.dir, "outside-backups");
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, "keep"), "untouched");
+  const alias = path.join(f.data, "backup-alias");
+  fs.symlinkSync(outside, alias);
+  for (const backupDir of [outside, alias, f.production, f.data]) {
+    const result = probe(f.home, { TISTORY_DATA_DIR: f.data, TISTORY_BACKUP_DIR: backupDir }, `require(${JSON.stringify(backupsModule)}).backupDir();`);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr + result.stdout, /Unsafe test backup directory/);
+  }
+  assert.deepEqual(fs.readdirSync(outside), ["keep"]);
+  assert.equal(fs.existsSync(f.production), false);
+});
+
 test("bootstrap forwards focused paths/options, sets env before imports, and cleans only its own root", () => {
   const f = fixture();
   const file = path.join(f.dir, "bootstrap.test.ts");
@@ -190,21 +208,31 @@ test("bootstrap forwards focused paths/options, sets env before imports, and cle
     import fs from 'node:fs';
     import { test } from 'node:test';
     import { dataDir } from ${JSON.stringify(databaseModule)};
+    import { backupDir, createDbBackup } from ${JSON.stringify(backupsModule)};
     fs.writeFileSync(${JSON.stringify(record)}, dataDir());
-    test('selected', () => {
+    test('selected', async () => {
       assert.equal(process.env.NODE_ENV, 'test');
       assert.equal(dataDir(), process.env.TISTORY_DATA_DIR);
       assert.equal(fs.statSync(dataDir()).mode & 0o777, 0o700);
       assert.notEqual(dataDir(), ${JSON.stringify(f.data)});
+      assert.equal(backupDir(), dataDir() + '/backups');
+      assert.equal(process.env.AWS_BEARER_TOKEN_BEDROCK, undefined);
+      assert.equal(process.env.AZURE_OPENAI_API_KEY, undefined);
+      assert.equal(process.env.NODE_OPTIONS, undefined);
+      await createDbBackup();
     });
     test('must be filtered out', () => { throw new Error('argument forwarding failed'); });
   `);
-  const result = run(f.home, [runner, "--test-name-pattern=^selected$", file], { TISTORY_DATA_DIR: f.data, NODE_ENV: "production" });
+  const result = run(f.home, [runner, "--test-name-pattern=^selected$", file], {
+    TISTORY_DATA_DIR: f.data, TISTORY_BACKUP_DIR: f.data, NODE_ENV: "production",
+    AWS_BEARER_TOKEN_BEDROCK: "synthetic-secret", AZURE_OPENAI_API_KEY: "synthetic-secret",
+  });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const childRoot = fs.readFileSync(record, "utf8");
   assert.equal(fs.existsSync(childRoot), false);
   assert.equal(fs.readFileSync(path.join(f.data, "keep"), "utf8"), "owned by caller");
+  assert.deepEqual(fs.readdirSync(f.data), ["keep"]);
   assert.equal(fs.existsSync(f.production), false);
 
   const failed = run(f.home, [runner, file], { TISTORY_DATA_DIR: f.data });

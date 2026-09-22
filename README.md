@@ -120,7 +120,8 @@ TISTORY_HEADFUL=1 TISTORY_SLOWMO=0 npm run studio   # 표시하되 지연 없음
 | `npm run verify:traces` | 빌드 목록에 로컬 데이터·자격 파일·과거 산출물이 섞이지 않았는지 검사 |
 | `npm run verify:e2e` | 전체 검증 + 에디터 브라우저 스모크 테스트 |
 | `npm run test:e2e` | 임시 DB와 전용 로컬 Next 서버로 에디터 브라우저 스모크 테스트 |
-| `npm run test:e2e -- --history-only` | 같은 격리 환경에서 뒤로·앞으로가기 저장 보호와 경계 화면만 검증 |
+| `npm run test:e2e -- --production` | 같은 격리 환경에서 빌드 후 `next start`로 전체 브라우저 검사, CI에서 사용 |
+| `npm run test:e2e -- --history-only` | 같은 격리 환경에서 편집 저장·이미지 응답·화면 이동의 경계 사례를 집중 검증 |
 | `npm run seed` | 초기 토픽 시드 |
 | `npm run tistory:login` | 티스토리 로그인 세션 저장 (1회) |
 | `npm run tistory:inspect` | 티스토리 에디터 DOM 구조 덤프 (셀렉터 디버깅) |
@@ -128,14 +129,16 @@ TISTORY_HEADFUL=1 TISTORY_SLOWMO=0 npm run studio   # 표시하되 지연 없음
 | `npm run harvest:monetize` | 원격 공개 HTML/GSC를 읽는 수익화 후보 점검; `--apply`는 의도적으로 차단 |
 | `npm run backfill:urls` | 발행글 `posts.tistory_url` 백필 (사이트맵 제목 매칭, 일회성) |
 
-단위 테스트는 `npm test`로 실행합니다. 시작 스크립트가 모듈을 불러오기 전에 전용 임시 `TISTORY_DATA_DIR`를 만들고 종료 시 자기 임시 경로만 정리합니다. 특정 파일은 `npm test -- tests/content-safety.test.ts`, 리포터는 `npm test -- --test-reporter=dot`처럼 지정합니다. 테스트 모드에서 운영 경로·비임시 경로·DB 심볼릭 링크는 거부하며, 테스트 파일 안에서 환경변수만 뒤늦게 설정하는 방식에 의존하지 않습니다.
+단위 테스트는 `npm test`로 실행합니다. 시작 스크립트가 모듈을 불러오기 전에 임시 데이터·HOME 경로를 만들고 운영 인증정보와 경로 설정을 제외합니다. 프로젝트의 `.env*` 설정을 읽지 않으며, 종료 시 자기 임시 경로만 정리합니다. 특정 파일은 `npm test -- tests/content-safety.test.ts`, 리포터는 `npm test -- --test-reporter=dot`처럼 지정합니다. 테스트 모드의 DB는 OS 임시 경로여야 하고 백업 경로는 해당 데이터 폴더의 하위여야 합니다. 운영 경로·DB 심볼릭 링크·백업 경로의 심볼릭 링크 이탈은 거부합니다.
 
-브라우저 스모크 테스트는 외부 API를 호출하지 않고 임시 `TISTORY_DATA_DIR`를 사용합니다. Chromium이 없으면 `npx playwright install chromium`을 한 번 실행한 뒤 `npm run test:e2e`를 실행하세요.
+브라우저 스모크 테스트도 같은 격리 설정으로 별도 Next 서버를 실행합니다. 브라우저의 외부 요청과 서버의 Node fetch/HTTP/socket 외부 서비스 요청을 차단하며, 서버에는 로컬 통신과 Google 폰트 다운로드만 허용합니다. Next 개발 서버의 버전 조회는 오프라인 응답으로 대체합니다. 이는 테스트용 가드이며 일반적인 OS 파일·네트워크 샌드박스는 아닙니다. Chromium이 없으면 `npx playwright install chromium`을 한 번 실행한 뒤 `npm run test:e2e`를 실행하세요.
+
+GitHub Actions는 기존 타입·린트·단위·빌드·파일 목록 검사와 별도 작업에서 Chromium을 설치하고 프로덕션 브라우저 검사를 실행하도록 구성되어 있습니다. 모델 호출·티스토리 발행은 CI에 포함하지 않습니다. 개발 모드의 React/Next 성능 측정 오류가 비즈니스 검증에 섞이지 않도록 CI는 `--production`을 사용합니다.
 
 ## 데이터
 
 - **DB**: SQLite (`~/.tistory-studio/studio.db`, 또는 `TISTORY_DATA_DIR`). 프로젝트 트리 밖에 두어 dev watcher 무한 리컴파일 회피.
-- **이미지**: `~/.tistory-studio/thumbnails/<draftId>/main.jpg`
+- **이미지**: `~/.tistory-studio/thumbnails/<draftId>/<slot>.<storageKey>.jpg`. 새 이미지는 별도 파일로 저장하고 DB가 현재 파일을 가리킵니다. 기존 `main.jpg` 등 구형 파일도 읽습니다.
 - 주요 테이블: `topics`(상태 머신), `drafts`, `posts`(발행/예약 기록), `draft_thumbnails`, `settings`(하루 발행 개수 등), `gsc_*`
 
 ### Durable job worker
@@ -143,8 +146,9 @@ TISTORY_HEADFUL=1 TISTORY_SLOWMO=0 npm run studio   # 표시하되 지연 없음
 - 새 durable job은 SQLite lease와 fencing token으로 한 worker만 실행합니다. 만료된 lease는 남은 시도 횟수에 따라 재대기 또는 실패 처리됩니다.
 - 마이그레이션 전 `queue_version = 0` 작업은 읽기 전용 이력으로 유지되며 worker가 claim하지 않습니다.
 - worker는 `draft`, `draft.repair`, `editorial.review`, `topics.suggest`, `publish.run`, `publish.verify`, `strategy.measure`, `rewrite.suggest`, `rewrite.apply`, `rewrite.measure`를 처리합니다.
-- `publish.run`과 `rewrite.apply`는 SQLite의 `tistory.write` resource lease를 공유하므로 worker 프로세스가 여러 개여도 티스토리 쓰기가 직렬화됩니다.
+- `publish.run`과 `rewrite.apply`는 SQLite의 `tistory.write` resource lease로 외부 쓰기를 직렬화합니다. 운영 진입점은 같은 데이터 폴더에 worker 하나만 허용하며 중복 실행은 scheduler/claim 전에 거부합니다. 실행 중 `runtime/worker-lock.sqlite`를 삭제하거나 바꾸지 마세요. 이 잠금은 기본 DB를 잠그지 않으며 정상 종료나 프로세스 사망 시 해제됩니다.
 - 리라이트 수정은 최종 저장 클릭 전에 외부 효과 fence를 기록합니다. 클릭 후 결과를 확인하지 못하면 자동 재시도하지 않고 `uncertain` 상태에서 운영자 확인을 기다립니다.
+- 명시적 리라이트 재시도는 새 시도 ID와 payload를 사용하며 이전 제출·확인 이력을 유지합니다. 이미 적용된 같은 작업/revision 또는 삭제된 작업의 과거 시도는 되살리지 않습니다. 주제/로그 삭제로 제거되는 원격 처리 기록은 `deleted_remote_effects`에 보존해 오래된 백업으로 해당 이력이 지워지는 복구를 막습니다.
 - worker 시작 시 발행 확인·전략 측정·리라이트 효과 측정을 enqueue하고, 이후 주기적으로 idempotent enqueue합니다. 명시적 재검증 API도 같은 durable queue를 사용합니다.
 - worker는 별도 heartbeat를 로컬 runtime 상태에 기록하고, 시작 시 누락된 DB 백업을 확인한 뒤 매일 로컬 시각 03:00 전후에 자동 백업합니다.
 - `npm run studio`는 `Ctrl+C` 한 번으로 Next와 worker를 함께 안전 종료합니다. 종료 중 두 번째 `Ctrl+C`는 즉시 강제 종료하고, `STUDIO_SHUTDOWN_TIMEOUT_MS`(기본 30000ms) 뒤에도 남은 프로세스는 자동으로 `SIGKILL`됩니다.

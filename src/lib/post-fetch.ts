@@ -2,6 +2,7 @@
 // 본문 수정은 Playwright가 담당하고, 여기서는 LLM 컨텍스트용 텍스트만 추출한다.
 
 import { userAgentTag } from "./brand";
+import { rewritePostIdFromUrl } from "./post-edit-rewrite";
 
 export interface FetchedPost {
   title: string;
@@ -19,7 +20,12 @@ function decodeEntities(s: string): string {
 }
 
 export async function fetchPostTitleIntro(url: string): Promise<FetchedPost> {
+  if (rewritePostIdFromUrl(url) === null) {
+    throw new Error("Rewrite target must be an article on the configured TISTORY_BLOG_URL.");
+  }
   const res = await fetch(url, {
+    // Fail closed on redirects, including cross-origin and private destinations.
+    redirect: "manual",
     headers: {
       "User-Agent":
         `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ${userAgentTag()}`,

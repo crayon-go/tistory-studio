@@ -142,5 +142,12 @@ export function normalizeEditorialEvaluation(value: EditorialEvaluation): Editor
   if (value.confidence < EDITORIAL_MIN_CONFIDENCE) {
     return failClosedEditorialEvaluation(`confidence ${value.confidence.toFixed(2)} < ${EDITORIAL_MIN_CONFIDENCE.toFixed(2)}`);
   }
+  if (value.verdict === "PASS" && value.findings.some((finding) => finding.severity === "block")) {
+    return {
+      ...value,
+      verdict: "RESEARCH_REQUIRED",
+      validationError: "editorial PASS contradicts blocking findings",
+    };
+  }
   return value;
 }

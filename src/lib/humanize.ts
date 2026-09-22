@@ -1,5 +1,6 @@
-import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "./anthropic";
-import { pickXmlTag } from "./llm-output";
+import { anthropic, completedModelText, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "./anthropic";
+import { fencedCodeBlocks, pickXmlTag } from "./llm-output";
+import { runModelRequest } from "./model-request";
 
 // AI가 생성한 블로그 본문에서 "AI 티"(번역투·결말 공식·hype 어휘·접속사 남발 등)를
 // 제거하는 윤문 단계. /humanize-korean 스킬의 quick-rules.md(v2.0) 룰북을 시스템
@@ -127,6 +128,7 @@ export async function humanizeDraftBody(input: HumanizeInput): Promise<HumanizeR
 
   // 본문 길이와 무관하게 모든 글을 윤문·검사한다.
   const first = await runRewrite(original, input);
+  input.signal?.throwIfAborted();
   const chosen = first.body;
   let usage = first.usage;
   const changeRate = charChangeRate(original, chosen);
@@ -159,6 +161,7 @@ export async function humanizeDraftBody(input: HumanizeInput): Promise<HumanizeR
 
   // 자체검증 (2차 호출) — 윤문은 1회만, 재윤문하지 않는다.
   const check = await runSelfCheck(original, chosen, input.signal);
+  input.signal?.throwIfAborted();
   usage = mergeUsage(usage, check.usage);
   const notes: string[] = [];
   if (check.notes && check.notes !== "통과") notes.push(check.notes);
@@ -200,56 +203,50 @@ async function runRewrite(
     "</body>",
   ].filter(Boolean);
 
-  const stream = anthropic().messages.stream(
-    {
-      model: DRAFT_MODEL_ID,
-      max_tokens: HUMANIZE_MAX_TOKENS,
-      output_config: DRAFT_OUTPUT_CONFIG,
-      system: [
-        {
-          type: "text",
-          text: HUMANIZE_SYSTEM_PROMPT,
-          cache_control: { type: "ephemeral" },
-        },
-      ],
-      messages: [{ role: "user", content: ctxLines.join("\n") }],
-    },
-    input.signal ? { signal: input.signal } : undefined
-  );
+  return runModelRequest(async (signal) => {
+    const stream = anthropic().messages.stream(
+      {
+        model: DRAFT_MODEL_ID,
+        max_tokens: HUMANIZE_MAX_TOKENS,
+        output_config: DRAFT_OUTPUT_CONFIG,
+        system: [
+          {
+            type: "text",
+            text: HUMANIZE_SYSTEM_PROMPT,
+            cache_control: { type: "ephemeral" },
+          },
+        ],
+        messages: [{ role: "user", content: ctxLines.join("\n") }],
+      },
+      { signal, maxRetries: 0 }
+    );
 
-  let chars = 0;
-  if (input.onProgress) {
-    stream.on("text", (delta: string) => {
-      chars += delta.length;
-      input.onProgress?.(chars);
-    });
-  }
+    let chars = 0;
+    if (input.onProgress) {
+      stream.on("text", (delta: string) => {
+        if (signal.aborted) return;
+        chars += delta.length;
+        input.onProgress?.(chars);
+      });
+    }
 
-  const message = await stream.finalMessage();
+    const message = await stream.finalMessage();
+    signal.throwIfAborted();
+    const rewritten = pickXmlTag(completedModelText(message), "body");
+    if (!rewritten) {
+      throw new Error("윤문 응답에서 <body> 태그를 찾지 못함");
+    }
 
-  if (message.stop_reason === "max_tokens") {
-    throw new Error(`윤문 응답이 max_tokens(${HUMANIZE_MAX_TOKENS})에 걸려 잘렸습니다.`);
-  }
-
-  const textBlock = message.content.find((b) => b.type === "text");
-  if (!textBlock || textBlock.type !== "text") {
-    throw new Error("윤문 응답에 텍스트 블록이 없음");
-  }
-
-  const rewritten = pickXmlTag(textBlock.text, "body");
-  if (!rewritten) {
-    throw new Error("윤문 응답에서 <body> 태그를 찾지 못함");
-  }
-
-  return {
-    body: rewritten,
-    usage: {
-      inputTokens: message.usage.input_tokens,
-      outputTokens: message.usage.output_tokens,
-      cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
-      cacheCreateTokens: message.usage.cache_creation_input_tokens ?? 0,
-    },
-  };
+    return {
+      body: rewritten,
+      usage: {
+        inputTokens: message.usage.input_tokens,
+        outputTokens: message.usage.output_tokens,
+        cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
+        cacheCreateTokens: message.usage.cache_creation_input_tokens ?? 0,
+      },
+    };
+  }, { signal: input.signal });
 }
 
 async function runSelfCheck(
@@ -267,39 +264,40 @@ async function runSelfCheck(
     rewritten,
   ].join("\n");
 
-  const message = await anthropic().messages.create(
-    {
-      model: DRAFT_MODEL_ID,
-      max_tokens: 1024,
-      output_config: DRAFT_OUTPUT_CONFIG,
-      system: SELFCHECK_SYSTEM_PROMPT,
-      messages: [{ role: "user", content: userPrompt }],
-    },
-    signal ? { signal } : undefined
-  );
+  return runModelRequest(async (requestSignal) => {
+    const message = await anthropic().messages.create(
+      {
+        model: DRAFT_MODEL_ID,
+        max_tokens: 1024,
+        output_config: DRAFT_OUTPUT_CONFIG,
+        system: SELFCHECK_SYSTEM_PROMPT,
+        messages: [{ role: "user", content: userPrompt }],
+      },
+      { signal: requestSignal, maxRetries: 0 }
+    );
+    requestSignal.throwIfAborted();
+    const parsed = parseHumanizeSelfCheck(completedModelText(message));
 
-  const textBlock = message.content.find((b) => b.type === "text");
-  const text = textBlock && textBlock.type === "text" ? textBlock.text : "";
-  const parsed = parseHumanizeSelfCheck(text);
-
-  return {
-    // 태그 파싱 실패 시 안전하게 통과로 두지 않고 fail 처리(원본 유지 유도).
-    pass: parsed.pass,
-    notes: parsed.notes,
-    usage: {
-      inputTokens: message.usage.input_tokens,
-      outputTokens: message.usage.output_tokens,
-      cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
-      cacheCreateTokens: message.usage.cache_creation_input_tokens ?? 0,
-    },
-  };
+    return {
+      // 태그 파싱 실패 시 안전하게 통과로 두지 않고 fail 처리(원본 유지 유도).
+      pass: parsed.pass,
+      notes: parsed.notes,
+      usage: {
+        inputTokens: message.usage.input_tokens,
+        outputTokens: message.usage.output_tokens,
+        cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
+        cacheCreateTokens: message.usage.cache_creation_input_tokens ?? 0,
+      },
+    };
+  }, { signal });
 }
 
 export function parseHumanizeSelfCheck(text: string): { pass: boolean; notes: string } {
   const passRaw = pickXmlTag(text, "pass").trim().toLowerCase();
+  const notes = pickXmlTag(text, "notes");
   return {
-    pass: passRaw === "true",
-    notes: pickXmlTag(text, "notes") || "",
+    pass: passRaw === "true" && Boolean(notes),
+    notes,
   };
 }
 
@@ -308,7 +306,7 @@ export function humanizePreservationViolations(original: string, rewritten: stri
   compareExact("숫자·단위", protectedNumbers(original), protectedNumbers(rewritten), violations);
   compareExact("링크", markdownLinks(original), markdownLinks(rewritten), violations);
   compareExact("헤딩", linesMatching(original, /^#{1,6}\s+.+$/), linesMatching(rewritten, /^#{1,6}\s+.+$/), violations);
-  compareExact("코드 펜스", fencedBlocks(original), fencedBlocks(rewritten), violations);
+  compareExact("코드 펜스", fencedCodeBlocks(original), fencedCodeBlocks(rewritten), violations);
   compareExact("표", linesMatching(original, /^\s*\|.*\|\s*$/), linesMatching(rewritten, /^\s*\|.*\|\s*$/), violations);
   return violations;
 }
@@ -323,10 +321,6 @@ function markdownLinks(value: string): string[] {
 
 function linesMatching(value: string, pattern: RegExp): string[] {
   return value.split("\n").filter((line) => pattern.test(line));
-}
-
-function fencedBlocks(value: string): string[] {
-  return [...value.matchAll(/```[^\n]*\n[\s\S]*?```/g)].map((match) => match[0]);
 }
 
 function compareExact(label: string, before: string[], after: string[], out: string[]) {

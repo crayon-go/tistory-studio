@@ -1,23 +1,17 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { inheritDraftContentAudit } from "@/lib/content-audit-store";
-import { parseEvidenceBundle } from "@/lib/content-policy";
 import {
   generateAllThumbnailsStreaming,
   isThumbnailSlotAvailable,
   UNAVAILABLE_THUMBNAIL_MESSAGE,
   SLOT_DEFINITIONS,
-  type GeneratedThumbnailCandidate,
   type SlotKey,
 } from "@/lib/thumbnails";
 import { sseController, SSE_HEADERS } from "@/lib/sse";
-import { PRIMARY_SLOT, type ThumbnailCandidate } from "@/lib/thumbnails-types";
-import { normalizeThumbnailSlots } from "@/lib/thumbnail-cache";
-import {
-  deleteThumbnailDir,
-  persistThumbnailAtomically,
-  thumbnailUrl,
-} from "@/lib/thumbnail-storage";
+import type { ThumbnailCandidate } from "@/lib/thumbnails-types";
+import { commitThumbnailResult, normalizeThumbnailSlots, readThumbnailGenerationSnapshot } from "@/lib/thumbnail-cache";
+import { deleteThumbnailDir } from "@/lib/thumbnail-storage";
 
 // gpt-image-2.5(최대 10분) 실패 시 gpt-image-1.5(최대 2분)로 순차 폴백 → 최악 12분.
 export const maxDuration = 780;
@@ -75,42 +69,16 @@ export async function POST(
 ) {
   const { id } = await params;
   const conn = db();
-  const draft = conn
-    .prepare(
-      `SELECT d.title, d.body_md, d.tistory_category, t.keyword, t.category as topic_category,
-              a.evidence_bundle
-       FROM drafts d JOIN topics t ON t.id = d.topic_id
-       LEFT JOIN draft_content_audits a
-         ON a.draft_id = d.id AND a.draft_revision = d.revision
-       WHERE d.id = ?`
-    )
-    .get(Number(id)) as
-    | {
-        title: string;
-        body_md: string;
-        tistory_category: string | null;
-        keyword: string | null;
-        topic_category: string;
-        evidence_bundle: string | null;
-      }
-    | undefined;
+  const snapshot = readThumbnailGenerationSnapshot(conn, Number(id));
 
-  if (!draft) {
+  if (!snapshot) {
     return new Response(
       `event: error\ndata: ${JSON.stringify({ message: "draft not found" })}\n\n`,
       { status: 404, headers: { "Content-Type": "text/event-stream" } }
     );
   }
 
-  const ctx = {
-    title: draft.title,
-    keyword: draft.keyword,
-    category: draft.topic_category,
-    bodyFull: draft.body_md ?? "",
-    evidence: parseEvidenceBundle(draft.evidence_bundle)?.entries
-      .filter((entry) => entry.type === "OFFICIAL_SOURCE" && entry.sourceUrl)
-      .map((entry) => `${entry.source}: ${entry.fact}`) ?? [],
-  };
+  const ctx = snapshot.context;
 
   const slotsState: SlotState[] = SLOT_DEFINITIONS.map(({ key }) =>
     isThumbnailSlotAvailable(ctx.bodyFull, key)
@@ -118,15 +86,16 @@ export async function POST(
       : { key, status: "failed", error: UNAVAILABLE_THUMBNAIL_MESSAGE }
   );
 
+  const cancellation = new AbortController();
   const stream = new ReadableStream({
     async start(controller) {
       const { send, close } = sseController(controller);
-      let aborted = false;
       const onAbort = () => {
-        aborted = true;
+        cancellation.abort();
         close();
       };
       req.signal.addEventListener("abort", onAbort);
+      if (req.signal.aborted) onAbort();
 
       // 상태를 지원하는 클라이언트와 기존 init/slot 소비자 모두 지원한다.
       send("init", {
@@ -138,57 +107,30 @@ export async function POST(
       });
 
       try {
-        for await (const result of generateAllThumbnailsStreaming(ctx, req.signal)) {
-          if (aborted) break;
-          const candidate = result.candidate
-            ? await persistCandidate(Number(id), result.key, result.candidate)
-            : undefined;
-          if (aborted) break;
+        for await (const result of generateAllThumbnailsStreaming(ctx, cancellation.signal)) {
+          if (cancellation.signal.aborted) break;
+          const committed = await commitThumbnailResult(conn, Number(id), snapshot, result, cancellation.signal);
           // 메모리 상태 업데이트
           const idx = slotsState.findIndex((s) => s.key === result.key);
           if (idx >= 0) {
             slotsState[idx] = {
               key: result.key,
               status: result.status,
-              candidate,
+              candidate: committed.candidate ?? undefined,
               error: result.error,
             };
           }
-          // 대표 썸네일은 main 슬롯만. 본문 삽화(body1/body2/outro)가 성공했다고
-          // selected_thumbnail_key를 덮어쓰면 발행 검증(ensureSelectedThumbnailValid)이
-          // "unsupported thumbnail key"로 거부한다.
-          let revision: number | null = null;
-          if (result.key === PRIMARY_SLOT && result.status === "done" && candidate) {
-            revision = conn.transaction(() => {
-              const updated = conn
-                .prepare(
-                  `UPDATE drafts
-                   SET selected_thumbnail_key = ?, revision = revision + 1, updated_at = datetime('now')
-                   WHERE id = ? RETURNING revision`
-                )
-                .get(result.key, Number(id)) as { revision: number } | undefined;
-              const next = updated?.revision ?? null;
-              if (next !== null) inheritDraftContentAudit(conn, Number(id), next - 1, next);
-              return next;
-            })();
-          }
-          // 클라이언트로 푸시
-          send("slot", {
-            key: result.key,
-            status: result.status,
-            candidate: candidate ?? null,
-            error: result.error ?? null,
-            revision,
-          });
+          // Both the immutable file and its cache pointer are durable before success.
+          send("slot", committed);
         }
-        if (!aborted) send("done", {});
+        if (!cancellation.signal.aborted) send("done", {});
       } catch (err) {
-        if (!aborted) {
+        if (!cancellation.signal.aborted) {
           for (const slot of slotsState) {
             if (slot.status !== "pending") continue;
             slot.status = "failed";
             slot.error = "생성이 완료되지 않았습니다. 다시 생성해 주세요.";
-            send("slot", slot);
+            send("slot", { ...slot, baseRevision: null, revision: null });
           }
           send("error", {
             message: err instanceof Error ? err.message : String(err),
@@ -196,22 +138,11 @@ export async function POST(
         }
       } finally {
         req.signal.removeEventListener("abort", onAbort);
-        // 결과 캐시 저장 (성공한 것만 의미 있지만 실패도 같이 저장 → 재방문 시 빨간 표시도 유지)
-        if (!aborted) {
-          const payload: CachedPayload = {
-            slots: slotsState,
-            generatedAt: new Date().toISOString(),
-          };
-          conn
-            .prepare(
-              `INSERT INTO draft_thumbnails (draft_id, payload, generated_at)
-               VALUES (?, ?, datetime('now'))
-               ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = datetime('now')`
-            )
-            .run(Number(id), JSON.stringify(payload));
-        }
         close();
       }
+    },
+    cancel() {
+      cancellation.abort();
     },
   });
 
@@ -241,19 +172,4 @@ export async function DELETE(
   })();
   await deleteThumbnailDir(draftId);
   return NextResponse.json({ ok: true });
-}
-
-async function persistCandidate(
-  draftId: number,
-  key: SlotKey,
-  candidate: GeneratedThumbnailCandidate
-): Promise<ThumbnailCandidate> {
-  await persistThumbnailAtomically(draftId, key, candidate.buffer, candidate.contentHash);
-  const { buffer: _buffer, ...rest } = candidate;
-  void _buffer;
-  return {
-    ...rest,
-    url: thumbnailUrl(draftId, key, candidate.contentHash),
-    ext: "jpg",
-  };
 }

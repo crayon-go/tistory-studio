@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { buildFactSheet, formatFactSheet, factSheetEvidenceBundle, type FactSheet } from "../src/lib/fact-sheet";
+import { auditContentSafety } from "../src/lib/content-safety";
 
 // Offline fixtures retain the critical distinctions in the live official documents.
 const officialPages: Record<string, string> = {
@@ -198,6 +199,11 @@ describe("fact-sheet", () => {
       assert.equal(sheet.entries.length, 3);
       assert.ok(sheet.errors.length > 0);
       assert.ok(sheet.errors.every((error) => error.includes("https://code.visualstudio.com/docs/configure/keybindings")));
+      const audit = auditContentSafety({ title: "VS Code 안내", bodyMd: "VS Code 문서를 참고합니다.",
+        metaDescription: null, finalLead: "VS Code 안내", evidenceBundle: factSheetEvidenceBundle(sheet), collectionErrors: sheet.errors });
+      // Navigation-only HTML misses mandatory selectors; transport failures alone do not prove a critical gap.
+      assert.equal(audit.findings.some((finding) => finding.code === "critical_official_evidence_incomplete" && finding.level === "block"), failure === "navigation");
+      assert.equal(audit.qualityState, failure === "navigation" ? "RESEARCH_REQUIRED" : "PASSED");
     }
   });
 
@@ -218,6 +224,14 @@ describe("fact-sheet", () => {
       assert.ok(sheet.errors[0].includes(reason === "missing" ? "missing critical selector" : "exceeds excerpt budget"));
       assert.ok(sheet.entries[0].fact.includes("Do not rebase commits"));
       assert.ok(!sheet.entries[0].fact.includes("long paragraph"));
+      for (const collectionErrors of [sheet.errors, JSON.stringify(sheet.errors)]) {
+        const audit = auditContentSafety({ title: "Git 안내", bodyMd: "Git 공식 문서를 참고합니다.",
+          metaDescription: null, finalLead: "Git 안내", evidenceBundle: factSheetEvidenceBundle(sheet), collectionErrors });
+        const finding = audit.findings.find((item) => item.code === "critical_official_evidence_incomplete");
+        assert.equal(finding?.level, "block");
+        assert.equal(finding?.sample, sheet.errors[0]);
+        assert.equal(audit.qualityState, "RESEARCH_REQUIRED");
+      }
     }
   });
 
@@ -268,5 +282,17 @@ describe("fact-sheet", () => {
     const ollama = await buildFactSheet({ title: "Ollama 업데이트", keyword: "ollama" }, { fetch: fetchImpl as typeof fetch });
     assert.equal(ollama.entries.filter((entry) => entry.type === "OFFICIAL_SOURCE").length, 3);
     assert.equal(ollama.entries.some((entry) => entry.fact.includes("v1.2.3")), true);
+    for (const [sheet, title, bodyMd, codes] of [
+      [gemini, "Gemini 무료 플랜 비교", "Gemini 플랜의 기능과 한도를 비교합니다.", ["comparison_official_evidence_missing", "unsupported_title_commercial"]],
+      [ollama, "Ollama 최신 버전 업데이트", "Ollama 최신 버전은 v1.2.3입니다. 백업 후 macOS에서 업데이트하고 버전 확인 후 실패하면 롤백합니다.", ["update_current_source_missing", "update_current_version_missing", "current_claim_official_evidence_missing", "unsupported_version"]],
+    ] as const) {
+      const bundle = factSheetEvidenceBundle(sheet);
+      const audit = auditContentSafety({ title, bodyMd, metaDescription: null, finalLead: title, evidenceBundle: JSON.stringify(bundle) });
+      for (const code of codes) assert.equal(audit.findings.some((finding) => finding.code === code), false, `${title}: ${code}`);
+      for (const receipt of audit.evidenceReceipts ?? []) {
+        assert.ok(bundle.entries.some((entry) => entry.id === receipt.evidenceId && entry.fact === receipt.fact && entry.sourceUrl === receipt.sourceUrl));
+        assert.equal(receipt.match, "scoped_lexical");
+      }
+    }
   });
 });

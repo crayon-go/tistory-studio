@@ -1,8 +1,26 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { contentQualityChecks } from "../src/lib/content-quality";
+import { CONTENT_POLICY_VERSION } from "../src/lib/content-policy";
 
 describe("content-quality", () => {
+  it("rechecks persisted critical errors even when the stored quality state says PASSED", () => {
+    const input = {
+      title: "Alpha 안내", body_md: "Alpha 안내", tags: "", meta_description: "Alpha 안내", keyword: null,
+      content_policy_version: CONTENT_POLICY_VERSION, quality_state: "PASSED",
+      evidence_bundle: JSON.stringify({ policyVersion: CONTENT_POLICY_VERSION, collectedAt: "2026-07-12", entries: [] }),
+    };
+    const critical = "https://example.test/docs missing critical selector: /required exception/";
+    for (const collection_errors of [critical, JSON.stringify([critical])]) {
+      const checks = contentQualityChecks({ ...input, collection_errors });
+      assert.ok(checks.some((check) => check.area === "evidence" && check.level === "block" && check.detail.includes(critical)));
+    }
+    const optional = "https://example.test/docs HTTP 503";
+    const checks = contentQualityChecks({ ...input, collection_errors: JSON.stringify([optional]) });
+    assert.equal(checks.some((check) => check.area === "evidence" && check.level === "block"), false);
+    assert.ok(checks.some((check) => check.label === "근거 수집" && check.level === "warn"));
+  });
+
   it("blocks a leading TL;DR blockquote", () => {
     const checks = contentQualityChecks({
       title: "Claude Code 설치 오류 해결법",

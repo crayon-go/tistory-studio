@@ -1,11 +1,12 @@
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { parseEvidenceBundle } from "./content-policy";
 import { inheritDraftContentAudit } from "./content-audit-store";
 import { validateThumbnailBuffer } from "./thumbnail-quality";
-import { buildVisualBrief, THUMBNAIL_PROMPT_VERSION } from "./thumbnails";
+import { buildVisualBrief, THUMBNAIL_PROMPT_VERSION, type DraftContext, type SlotResult } from "./thumbnails";
 import { extractArticleSections, getBodyImageSectionIndexes, type BodyImageSlot } from "./article-layout";
-import { thumbnailFilePath, thumbnailRootDir, thumbnailUrl } from "./thumbnail-storage";
+import { stageThumbnail, thumbnailCandidateFilePath, thumbnailRootDir, thumbnailUrl, type StoredThumbnailCandidate } from "./thumbnail-storage";
 import {
   BODY_SLOT_ORDER,
   SLOT_DEFAULTS,
@@ -17,6 +18,114 @@ import {
 interface CachedPayload {
   slots: SlotState[];
   generatedAt: string;
+}
+
+export class ThumbnailConflictError extends Error {}
+
+export function readThumbnailGenerationSnapshot(conn: Database.Database, draftId: number) {
+  const row = conn.prepare(
+    `SELECT d.title, d.body_md, d.revision, t.keyword, t.category, a.evidence_bundle, dt.payload
+     FROM drafts d JOIN topics t ON t.id = d.topic_id
+     LEFT JOIN draft_content_audits a ON a.draft_id = d.id AND a.draft_revision = d.revision
+     LEFT JOIN draft_thumbnails dt ON dt.draft_id = d.id WHERE d.id = ?`
+  ).get(draftId) as {
+    title: string; body_md: string | null; revision: number; keyword: string | null;
+    category: string; evidence_bundle: string | null; payload: string | null;
+  } | undefined;
+  if (!row) return null;
+  const context: DraftContext = {
+    title: row.title, bodyFull: row.body_md ?? "", keyword: row.keyword, category: row.category,
+    evidence: parseEvidenceBundle(row.evidence_bundle)?.entries
+      .filter((entry) => entry.type === "OFFICIAL_SOURCE" && entry.sourceUrl)
+      .map((entry) => `${entry.source}: ${entry.fact}`) ?? [],
+  };
+  return {
+    context,
+    revision: row.revision,
+    contentHash: createHash("sha256").update(JSON.stringify(context)).digest("hex"),
+    slots: normalizeThumbnailSlots(parsePayload(row.payload)?.slots ?? []),
+  };
+}
+
+export async function commitThumbnailResult(
+  conn: Database.Database,
+  draftId: number,
+  snapshot: NonNullable<ReturnType<typeof readThumbnailGenerationSnapshot>>,
+  result: SlotResult,
+  signal: AbortSignal,
+  assertActive?: () => void
+) {
+  assertActive?.();
+  signal.throwIfAborted();
+  const generated = result.status === "done" ? result.candidate : undefined;
+  if (result.status === "done" && !generated) throw new Error("thumbnail success has no candidate");
+  const staged = generated
+    ? await stageThumbnail(draftId, result.key, generated.buffer, generated.contentHash)
+    : undefined;
+  let committed = false;
+  // FULL makes the WAL commit durable before a success event is exposed.
+  const synchronous = conn.pragma("synchronous", { simple: true }) as number;
+  try {
+    signal.throwIfAborted();
+    conn.pragma("synchronous = FULL");
+    const response = conn.transaction(() => {
+      // Job ownership must be checked under the same write lock as the image
+      // pointer, after all asynchronous staging and before installing any file.
+      assertActive?.();
+      signal.throwIfAborted();
+      const current = readThumbnailGenerationSnapshot(conn, draftId);
+      if (!current || current.contentHash !== snapshot.contentHash) {
+        throw new ThumbnailConflictError("article changed during image generation; regenerate the image");
+      }
+      const previous = current.slots.find((slot) => slot.key === result.key);
+      if (JSON.stringify(previous) !== JSON.stringify(snapshot.slots.find((slot) => slot.key === result.key))) {
+        throw new ThumbnailConflictError("thumbnail changed during image generation; reload before retrying");
+      }
+      let candidate: StoredThumbnailCandidate | undefined;
+      if (generated && staged) {
+        const { buffer: _buffer, ...metadata } = generated;
+        void _buffer;
+        candidate = {
+          ...metadata, url: thumbnailUrl(draftId, result.key, generated.contentHash),
+          storageKey: staged.storageKey, sourceContentHash: snapshot.contentHash,
+          sourceRevision: snapshot.revision,
+        };
+        staged.commit();
+      }
+      // Failure is an attempt outcome, not permission to erase prior provenance.
+      const retained: SlotState | null = result.status === "failed" && previous?.status === "done" && previous.candidate
+        ? previous
+        : null;
+      if (!retained) {
+        const slots = normalizeThumbnailSlots(current.slots);
+        slots[slots.findIndex((slot) => slot.key === result.key)] = {
+          key: result.key, status: result.status, candidate, error: result.error,
+        };
+        conn.prepare(
+          `INSERT INTO draft_thumbnails (draft_id, payload, generated_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = excluded.generated_at`
+        ).run(draftId, JSON.stringify({ slots, generatedAt: new Date().toISOString() }));
+      }
+      let revision: number | null = null;
+      if (result.key === "main" && candidate) {
+        revision = current.revision + 1;
+        conn.prepare(
+          `UPDATE drafts SET selected_thumbnail_key = 'main', revision = ?, updated_at = datetime('now') WHERE id = ?`
+        ).run(revision, draftId);
+        inheritDraftContentAudit(conn, draftId, current.revision, revision);
+      }
+      return {
+        key: result.key, status: result.status, candidate: candidate ?? null, error: result.error ?? null,
+        retained,
+        baseRevision: revision === null ? null : revision - 1, revision,
+      };
+    }).immediate();
+    committed = true;
+    return response;
+  } finally {
+    if (!committed) staged?.discard();
+    conn.pragma(`synchronous = ${synchronous}`);
+  }
 }
 
 // 생성 상태만 정규화한다. 섹션 배치 가능 여부는 현재 본문으로 별도 판단한다.
@@ -56,12 +165,17 @@ export async function ensureSelectedThumbnailValid(
   ).get(draftId) as {
     title: string;
     body_md: string | null;
+    revision: number;
     payload: string | null;
     evidence_bundle: string | null;
   } | undefined;
   if (!row) return invalid("draft not found");
 
-  const filePath = thumbnailFilePath(draftId, key);
+  const payload = parsePayload(row.payload);
+  const existingSlot = payload?.slots.find((slot) => slot.key === key);
+  if (existingSlot && existingSlot.status !== "done") return invalid("thumbnail generation is not successful");
+  const existing = existingSlot?.candidate;
+  const filePath = thumbnailCandidateFilePath(draftId, key, existing);
   let buffer: Buffer;
   try {
     buffer = await fs.readFile(filePath);
@@ -76,9 +190,6 @@ export async function ensureSelectedThumbnailValid(
     return invalid(error instanceof Error ? error.message : String(error));
   }
 
-  const payload = parsePayload(row.payload);
-  const existingSlot = payload?.slots.find((slot) => slot.key === key);
-  const existing = existingSlot?.candidate;
   if (existing?.validation?.passed && existing.contentHash !== validation.sha256) {
     return invalid("thumbnail hash mismatch");
   }
@@ -101,6 +212,7 @@ export async function ensureSelectedThumbnailValid(
   });
   const source = validSource(existing?.source) ? existing.source : "legacy";
   const candidate: ThumbnailCandidate = {
+    ...existing,
     id: existing?.id ?? `legacy-${draftId}-${key}`,
     source,
     modelTag: existing?.modelTag ?? "legacy",
@@ -121,11 +233,15 @@ export async function ensureSelectedThumbnailValid(
     const index = next.slots.findIndex((item) => item.key === key);
     if (index >= 0) next.slots[index] = slot;
     else next.slots.push(slot);
-    conn.prepare(
+    const updated = conn.prepare(
       `INSERT INTO draft_thumbnails (draft_id, payload, generated_at)
-       VALUES (?, ?, datetime('now'))
+       SELECT ?, ?, datetime('now') WHERE EXISTS (
+         SELECT 1 FROM drafts d LEFT JOIN draft_thumbnails dt ON dt.draft_id = d.id
+         WHERE d.id = ? AND d.revision = ? AND dt.payload IS ?
+       )
        ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = datetime('now')`
-    ).run(draftId, JSON.stringify(next));
+    ).run(draftId, JSON.stringify(next), draftId, row.revision, row.payload);
+    if (updated.changes !== 1) return invalid("thumbnail changed during validation");
   }
   return { ok: true, path: filePath, candidate, error: null, upgradedLegacy };
 }
@@ -160,7 +276,7 @@ export async function collectBodyImages(
     if (key === "main" || indexes[key] === null) continue;
     const slot = payload.slots.find((item) => item.key === key);
     if (slot?.status !== "done" || !slot.candidate?.altText?.trim()) continue;
-    const filePath = thumbnailFilePath(draftId, key);
+    const filePath = thumbnailCandidateFilePath(draftId, key, slot.candidate);
     let buffer: Buffer;
     try {
       buffer = await fs.readFile(filePath);
@@ -188,8 +304,11 @@ export async function cleanupThumbnailState(conn: Database.Database): Promise<{
     "SELECT id, revision, selected_thumbnail_key FROM drafts WHERE selected_thumbnail_key IS NOT NULL"
   ).all() as Array<{ id: number; revision: number; selected_thumbnail_key: string }>;
   for (const draft of selected) {
+    const cached = conn.prepare("SELECT payload FROM draft_thumbnails WHERE draft_id = ?").get(draft.id) as
+      { payload: string } | undefined;
+    const candidate = parsePayload(cached?.payload ?? null)?.slots.find((slot) => slot.key === "main")?.candidate;
     const exists = draft.selected_thumbnail_key === "main" && await fs.access(
-      thumbnailFilePath(draft.id, "main")
+      thumbnailCandidateFilePath(draft.id, "main", candidate)
     ).then(() => true, () => false);
     if (exists) continue;
     conn.transaction(() => {

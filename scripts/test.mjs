@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isolatedTestEnv } from "./test-env.mjs";
 
 const projectDir = fileURLToPath(new URL("../", import.meta.url));
 const args = process.argv.slice(2);
@@ -18,10 +19,12 @@ const interrupt = () => child?.kill("SIGINT");
 const terminate = () => child?.kill("SIGTERM");
 try {
   fs.chmodSync(root, 0o700);
-  child = spawn(process.execPath, ["--import", "tsx", "--test", ...args, ...files], {
+  fs.mkdirSync(path.join(root, "home"), { mode: 0o700 });
+  fs.mkdirSync(path.join(root, "environment"), { mode: 0o700 });
+  child = spawn(process.execPath, ["--import", new URL("./test-network-guard.mjs", import.meta.url).href, "--import", "tsx", "--test", ...args, ...files], {
     cwd: projectDir,
     stdio: "inherit",
-    env: { ...process.env, NODE_ENV: "test", TISTORY_DATA_DIR: root },
+    env: isolatedTestEnv(root),
   });
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);

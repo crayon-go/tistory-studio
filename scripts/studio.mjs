@@ -32,7 +32,7 @@ export function startSupervisor(options = {}) {
     },
   ];
   const spawnImpl = options.spawnImpl ?? spawn;
-  const timeoutMs = options.timeoutMs ?? Number(process.env.STUDIO_SHUTDOWN_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
+  const timeoutMs = resolveShutdownTimeout(options.timeoutMs ?? options.env?.STUDIO_SHUTDOWN_TIMEOUT_MS ?? process.env.STUDIO_SHUTDOWN_TIMEOUT_MS);
   const children = specs.map((spec) => ({
     name: spec.name,
     process: spawnImpl(spec.command, spec.args ?? [], {
@@ -43,8 +43,10 @@ export function startSupervisor(options = {}) {
     }),
   }));
   let stopping = false;
+  let finished = false;
   let shutdownSignal = "SIGTERM";
   let forceTimer;
+  let groupTimer;
   let resolveDone;
   const done = new Promise((resolve) => {
     resolveDone = resolve;
@@ -52,8 +54,12 @@ export function startSupervisor(options = {}) {
   const exited = new Map();
 
   function finishIfDone() {
+    if (finished) return;
     if (exited.size !== children.length) return;
+    if (children.some((child) => processGroupAlive(child.process.pid))) return;
     if (forceTimer) clearTimeout(forceTimer);
+    if (groupTimer) clearInterval(groupTimer);
+    finished = true;
     uninstall();
     const unexpected = [...exited.values()].find((exit) => exit.unexpected);
     resolveDone({
@@ -64,25 +70,29 @@ export function startSupervisor(options = {}) {
   }
 
   function shutdown(signal = "SIGTERM") {
-    if (stopping) return done;
+    if (stopping || finished) return done;
     stopping = true;
     shutdownSignal = signal;
     for (const child of children) signalProcessGroup(child.process, signal);
+    groupTimer = setInterval(finishIfDone, 25);
     forceTimer = setTimeout(() => {
       for (const child of children) {
-        if (!exited.has(child.name)) signalProcessGroup(child.process, "SIGKILL");
+        signalProcessGroup(child.process, "SIGKILL");
       }
+      finishIfDone();
     }, timeoutMs);
-    forceTimer.unref?.();
+    finishIfDone();
     return done;
   }
 
   function forceShutdown() {
-    stopping = true;
+    if (finished) return done;
+    if (!stopping) shutdown();
     if (forceTimer) clearTimeout(forceTimer);
     for (const child of children) {
-      if (!exited.has(child.name)) signalProcessGroup(child.process, "SIGKILL");
+      signalProcessGroup(child.process, "SIGKILL");
     }
+    finishIfDone();
     return done;
   }
 
@@ -125,6 +135,29 @@ export function resolveStudioPort(value) {
     throw new Error("STUDIO_PORT must be an integer between 1 and 65535");
   }
   return port;
+}
+
+export function resolveShutdownTimeout(value) {
+  if (value === undefined || value === null || value === "") return DEFAULT_TIMEOUT_MS;
+  const timeout = Number(value);
+  if (!Number.isSafeInteger(timeout) || timeout <= 0) {
+    throw new Error("STUDIO_SHUTDOWN_TIMEOUT_MS must be a positive integer");
+  }
+  return timeout;
+}
+
+export function processGroupAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(process.platform === "win32" ? pid : -pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === "ESRCH") return false;
+    // macOS can return EPERM while a killed group is being reaped. It can
+    // also mean permission denied; neither confirms that the group is gone.
+    if (error?.code === "EPERM") return true;
+    throw error;
+  }
 }
 
 export function signalProcessGroup(child, signal) {

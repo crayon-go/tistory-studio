@@ -2,10 +2,27 @@
 // 본문 전체(이미지 placeholder 포함)는 보존하고, 첫 텍스트 문단만 새 도입부로 바꾼다.
 // Playwright와 분리해 단위 테스트가 가능하게 한다.
 
+import { blogUrl } from "./blog-url";
+
 // 티스토리 글 URL(…/123, …/m/123, 쿼리·해시 포함)에서 글 번호를 추출.
 export function postIdFromUrl(url: string): number | null {
   const m = url.match(/\/(\d+)(?:[/?#]|$)/);
   return m ? Number(m[1]) : null;
+}
+
+// Unlike ID extraction, rewrite authorization requires the configured blog origin.
+export function rewritePostIdFromUrl(value: string): number | null {
+  try {
+    const url = new URL(value);
+    const configured = new URL(blogUrl());
+    if (!["http:", "https:"].includes(url.protocol) || url.origin !== configured.origin ||
+      url.username || url.password || configured.username || configured.password) return null;
+    const match = url.pathname.match(/^\/(?:m\/)?([1-9]\d*)$/);
+    const id = match ? Number(match[1]) : NaN;
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 // 본문에서 이미지 개수를 센다 — 티스토리 HTML 모드는 이미지를 [##_Image|...] placeholder

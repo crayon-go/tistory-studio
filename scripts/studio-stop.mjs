@@ -13,8 +13,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-
-const GRACE_MS = 8_000;
+import { processGroupAlive, resolveShutdownTimeout } from "./studio.mjs";
 
 // 스튜디오를 구성하는 실행 형태. argv 토큰과 정확히 맞춰본다 — `includes`로 문자열만
 // 훑으면 이 경로를 언급하는 무관한 명령(예: pgrep 커맨드라인 자체)까지 잡혀 위험하다.
@@ -22,17 +21,29 @@ const STUDIO_ENTRIES = [
   /^scripts\/studio\.mjs$/,
   /^scripts\/worker\.ts$/,
   /(^|\/)next\/dist\/bin\/next$/,
-  /(^|\/)tsx\/dist\/cli\.mjs$/,
 ];
 
-export function listStudioProcesses(cwd, psOutput) {
+const NODE_VALUE_OPTIONS = new Set([
+  "--require", "-r", "--import", "--loader", "--experimental-loader",
+  "--conditions", "-C", "--max-old-space-size", "--max-semi-space-size",
+  "--stack-size", "--inspect-port", "--title", "--redirect-warnings", "--unhandled-rejections",
+  "--diagnostic-dir", "--env-file", "--env-file-if-exists",
+]);
+const NODE_SWITCH_OPTIONS = new Set([
+  "--inspect", "--inspect-brk", "--inspect-wait", "--no-warnings", "--enable-source-maps",
+  "--trace-warnings", "--trace-deprecation", "--trace-uncaught", "--no-deprecation",
+  "--throw-deprecation", "--abort-on-uncaught-exception", "--expose-gc", "--use-strict",
+  "--experimental-strip-types",
+]);
+
+export function listStudioProcesses(cwd, psOutput, cwdMatches = commandCwdMatches) {
   const output = psOutput ?? execFileSync("ps", ["-eo", "pid=,ppid=,command="], { encoding: "utf8" });
   const rows = [];
   for (const line of output.split("\n")) {
     const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
     if (!match) continue;
     const [, pid, ppid, command] = match;
-    if (!isStudioProcess(command, cwd, Number(pid))) continue;
+    if (!isStudioProcess(command, cwd, Number(pid), cwdMatches)) continue;
     rows.push({ pid: Number(pid), ppid: Number(ppid), command });
   }
   return rows;
@@ -42,19 +53,41 @@ export function listStudioProcesses(cwd, psOutput) {
  * 이 저장소의 스튜디오 프로세스인지 판정한다.
  *
  * 두 조건을 모두 요구한다: (1) argv 토큰 중 하나가 스튜디오 진입점과 정확히 일치,
- * (2) 이 저장소 소속임이 확인됨(node_modules 절대경로 토큰 또는 실제 cwd 일치).
+ * (2) 실제 cwd가 이 저장소와 일치함. 의존성 경로만으로는 소속을 추론하지 않는다.
  * 남의 프로세스를 죽이는 사고를 막기 위해 확신이 없으면 제외한다.
  */
-function isStudioProcess(command, cwd, pid) {
+function isStudioProcess(command, cwd, pid, cwdMatches) {
   // next-server는 argv에 진입점이 안 남으므로(프로세스 제목을 갈아씀) cwd로만 판정한다.
-  if (/^next-server\b/.test(command.trim())) return commandCwdMatches(pid, cwd);
-  const tokens = command.split(/\s+/);
+  if (/^next-server\b/.test(command.trim())) return cwdMatches(pid, cwd);
+  const tokens = command.trim().split(/\s+/);
   // 실행 파일이 node여야 한다. 이 경로를 인자로 언급하는 grep·pgrep·셸을 배제한다.
   if (!/(^|\/)node(\d+(\.\d+)*)?$/.test(tokens[0] ?? "")) return false;
-  const entry = tokens.some((token) => STUDIO_ENTRIES.some((pattern) => pattern.test(token)));
+  // Only inspect the actual entrypoint, not script arguments or eval text.
+  let index = 1;
+  while (tokens[index]?.startsWith("-")) {
+    const option = tokens[index++];
+    if (option === "--") break;
+    const equals = option.indexOf("=");
+    const name = (equals < 0 ? option : option.slice(0, equals)).replaceAll("_", "-");
+    if (equals >= 0) {
+      if (!NODE_VALUE_OPTIONS.has(name) && !process.allowedNodeEnvironmentFlags.has(name)) return false;
+    } else if (NODE_VALUE_OPTIONS.has(name)) {
+      const value = tokens[index++];
+      if (!value || value.startsWith("-")) return false;
+    } else if (!NODE_SWITCH_OPTIONS.has(name)) {
+      // Unknown bare options have unknown arity. Fail closed rather than
+      // mistaking an option operand for the worker entrypoint.
+      return false;
+    }
+  }
+  if (/(^|\/)tsx\/dist\/cli\.mjs$/.test(tokens[index] ?? "")) {
+    index++;
+  }
+  const script = tokens[index] ?? "";
+  const entry = STUDIO_ENTRIES.some((pattern) => pattern.test(script)) ||
+    ["scripts/studio.mjs", "scripts/worker.ts"].some((name) => script === path.join(cwd, name));
   if (!entry) return false;
-  const inThisRepo = tokens.some((token) => token.startsWith(path.join(cwd, "node_modules")));
-  return inThisRepo || commandCwdMatches(pid, cwd);
+  return cwdMatches(pid, cwd);
 }
 
 // pid의 실제 작업 디렉토리를 확인해 다른 프로젝트의 동명 프로세스를 배제한다.
@@ -73,11 +106,14 @@ function commandCwdMatches(pid, cwd) {
 }
 
 function alive(pid) {
+  if (processGroupAlive(pid)) return true;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (error?.code === "ESRCH") return false;
+    if (error?.code === "EPERM") return true;
+    throw error;
   }
 }
 
@@ -102,6 +138,18 @@ async function main() {
     console.log("실행 중인 스튜디오 프로세스가 없습니다.");
     return;
   }
+  const stubborn = await stopStudioProcesses(found);
+  if (stubborn.length > 0) {
+    console.error(`중지 실패: ${stubborn.map((row) => row.pid).join(", ")}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log("스튜디오를 중지했습니다.");
+}
+
+export async function stopStudioProcesses(found, options = {}) {
+  const graceMs = options.graceMs ?? resolveShutdownTimeout(process.env.STUDIO_SHUTDOWN_TIMEOUT_MS) + 1_000;
+  const pollMs = options.pollMs ?? 250;
   // 슈퍼바이저를 먼저 정리하면 자식이 함께 죽는다. ppid=1(고아)도 여기서 잡힌다.
   const supervisors = found.filter((row) => row.command.includes("scripts/studio.mjs"));
   const targets = supervisors.length > 0 ? supervisors : found;
@@ -112,24 +160,21 @@ async function main() {
   for (const row of targets) signal(row.pid, "SIGTERM");
   console.log(`SIGTERM 전송: ${targets.map((row) => row.pid).join(", ")}`);
 
-  const deadline = Date.now() + GRACE_MS;
+  const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
     if (!found.some((row) => alive(row.pid))) break;
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
   const survivors = found.filter((row) => alive(row.pid));
   for (const row of survivors) {
     console.log(`SIGKILL: pid ${row.pid} (SIGTERM에 응답 없음)`);
     signal(row.pid, "SIGKILL");
   }
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  const stubborn = found.filter((row) => alive(row.pid));
-  if (stubborn.length > 0) {
-    console.error(`중지 실패: ${stubborn.map((row) => row.pid).join(", ")}`);
-    process.exitCode = 1;
-    return;
+  const killDeadline = Date.now() + 1_000;
+  while (Date.now() < killDeadline && found.some((row) => alive(row.pid))) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
-  console.log("스튜디오를 중지했습니다.");
+  return found.filter((row) => alive(row.pid));
 }
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];

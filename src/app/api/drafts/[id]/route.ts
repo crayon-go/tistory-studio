@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { currentDraftAudit, insertDraftContentAudit } from "@/lib/content-audit-store";
+import { draftEditorialContextHash } from "@/lib/draft-editorial";
 import {
   apiError,
   firstUnknownField,
@@ -38,7 +39,9 @@ export async function GET(
   if (draftId === null) {
     return apiError(400, "invalid_draft_id", "Draft id must be a positive integer.", "id");
   }
-  const draft = db()
+  const conn = db();
+  const draft = conn.transaction(() => {
+    const row = conn
     .prepare(
       `SELECT d.*, t.title as topic_title, t.keyword, t.category as topic_category, t.status as topic_status,
               a.policy_version as content_policy_version, a.model_id as generation_model_id,
@@ -49,9 +52,11 @@ export async function GET(
          ON a.draft_id = d.id AND a.draft_revision = d.revision
        WHERE d.id = ?`
     )
-    .get(draftId);
+    .get(draftId) as Record<string, unknown> | undefined;
+    return row ? { ...row, editorial_context_hash: draftEditorialContextHash(conn, draftId) } : null;
+  })();
   if (!draft) return NextResponse.json({ error: "not found" }, { status: 404 });
-  return NextResponse.json(draft);
+  return NextResponse.json(draft, { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function PATCH(

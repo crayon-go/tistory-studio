@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
 import Database from "better-sqlite3";
 import { chromium, type Browser, type Locator, type Page } from "playwright";
+import { isolatedTestEnv } from "./test-env.mjs";
+import { editorialContentHash } from "../src/lib/editorial-policy";
 
 const HOST = "127.0.0.1";
 const ROOT = process.cwd();
@@ -20,6 +23,7 @@ let originalNextEnv: string | null = null;
 let serverLogs = "";
 let cleaningUp = false;
 let historyScenarios = false;
+let diagnosticFailureId = 0;
 
 async function main() {
   originalNextEnv = await readFile(path.join(ROOT, "next-env.d.ts"), "utf8").catch((error) => {
@@ -39,11 +43,24 @@ async function main() {
     path.join(ROOT, smokeTsconfig),
     `${JSON.stringify({ extends: "./tsconfig.json" }, null, 2)}\n`
   );
-  process.env.TISTORY_DATA_DIR = dataDir;
+  const isolatedEnv = isolatedTestEnv(dataDir);
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, isolatedEnv);
+  await mkdir(isolatedEnv.HOME, { mode: 0o700 });
+  await mkdir(path.join(dataDir, "environment"), { mode: 0o700 });
   const draftId = await seedDatabase(dataDir);
 
   await ensureChromiumInstalled();
-  server = startServer(port, dataDir, distDir, smokeTsconfig);
+  const production = process.argv.includes("--production");
+  if (production) {
+    server = startServer(port, dataDir, distDir, smokeTsconfig, "build");
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.once("exit", code => code === 0 ? resolve() : reject(new Error(`Smoke production build failed.\n${serverLogs}`)));
+    });
+    server = null;
+  }
+  server = startServer(port, dataDir, distDir, smokeTsconfig, production ? "start" : "dev");
   await waitForServer(`${origin}/edit/${draftId}`);
 
   browser = await chromium.launch({ headless: true });
@@ -55,6 +72,18 @@ async function main() {
   const nullDraftMutations: string[] = [];
   let failSave = false;
   let draftPatchRequests = 0;
+  let holdSaveResponse = false;
+  let saveResponseCommitted = false;
+  let releaseSaveResponse: (() => void) | undefined;
+  let holdHomeNavigation = false;
+  let homeNavigationStarted = false;
+  let releaseHomeNavigation: (() => void) | undefined;
+  let thumbnailRevisionRace = false;
+  let retainThumbnailFailure = false;
+  let thumbnailOwnSaveRace = false;
+  let thumbnailRequestWaiting = false;
+  let releaseThumbnailResult: (() => void) | undefined;
+  let diagnosticProbeRequests = 0;
   let assistRequested = false;
   let releaseAssist: (() => void) | undefined;
   let healthFails = false;
@@ -88,6 +117,13 @@ async function main() {
   let editorialFixture: Record<string, unknown> = canaryEditorial;
   let editorialGetFails = false;
   let editorialDelay = 0;
+  let editorialSnapshotRace = false;
+  let editorialContextRace = false;
+  let mockEditorialContextHash = "fixture-context";
+  let releaseDraftRead: (() => void) | undefined;
+  let waitForEditorialSnapshot: Promise<void> | undefined;
+  let holdDraftThroughRepair = false;
+  let releaseInitialDraft: (() => void) | undefined;
   let editorialPollFails = false;
   let editorialPosts = 0;
   let editorialPollResult: Record<string, unknown> = { id: 789, status: "running", progress: null, result: null, error: null };
@@ -137,6 +173,7 @@ async function main() {
   });
   page.on("request", (request) => {
     const url = new URL(request.url());
+    if (url.pathname === "/api/diagnostic-script-probe") diagnosticProbeRequests++;
     if (nullDraftFields && !["GET", "HEAD"].includes(request.method())) {
       nullDraftMutations.push(`${request.method()} ${url.pathname}`);
     }
@@ -152,12 +189,26 @@ async function main() {
       await route.abort("blockedbyclient");
       return;
     }
+    if ((editorialSnapshotRace || editorialContextRace) && request.method() === "GET" && url.pathname === `/api/drafts/${draftId}`) {
+      await waitForEditorialSnapshot;
+    }
+    if (holdHomeNavigation && url.pathname === "/" && request.headers()["rsc"] === "1") {
+      homeNavigationStarted = true;
+      await new Promise<void>(resolve => { releaseHomeNavigation = resolve; });
+    }
     if (
       request.method() === "PATCH" &&
       url.origin === origin &&
       url.pathname === `/api/drafts/${draftId}`
     ) {
       draftPatchRequests++;
+      if (holdSaveResponse) {
+        const response = await route.fetch();
+        saveResponseCommitted = true;
+        await new Promise<void>(resolve => { releaseSaveResponse = resolve; });
+        await route.fulfill({ response });
+        return;
+      }
       await delay(500);
       if (failSave) {
         await route.fulfill({ status: 503, json: { error: "smoke_save_failed" } });
@@ -167,25 +218,58 @@ async function main() {
     if (url.pathname === `/api/drafts/${draftId}/assist`) {
       assistRequested = true;
       await new Promise<void>((resolve) => { releaseAssist = resolve; });
-      await route.fulfill({ json: { result: "AI가 제안한 대체 문단입니다." } });
+      await route.fulfill({ json: { result: "AI가 제안한 대체 문단입니다." } }).catch(() => {});
       return;
     }
     if (url.pathname === `/api/drafts/${draftId}` && request.method() === "GET" && nullDraftFields) {
       const response = await route.fetch();
       await route.fulfill({ json: {
         ...await response.json(), title: null, body_md: null, meta_description: null,
-        tags: null, tistory_category: null, quality_state: null,
+        tags: null, tistory_category: null, quality_state: null, editorial_context_hash: mockEditorialContextHash,
       } });
       return;
     }
     if (url.pathname === `/api/drafts/${draftId}` && request.method() === "GET" && draftStatusOverride) {
       const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), topic_status: draftStatusOverride, editorial_policy_version: "smoke-advisory", quality_state: "REJECTED" } });
+      await route.fulfill({ json: { ...await response.json(), topic_status: draftStatusOverride, editorial_policy_version: "smoke-advisory", quality_state: "REJECTED", editorial_context_hash: mockEditorialContextHash } });
+      return;
+    }
+    if (url.pathname === `/api/drafts/${draftId}` && request.method() === "GET") {
+      const response = await route.fetch();
+      const payload = { ...await response.json(), editorial_context_hash: mockEditorialContextHash };
+      if (holdDraftThroughRepair) await new Promise<void>(resolve => { releaseInitialDraft = resolve; });
+      await route.fulfill({ json: payload });
+      return;
+    }
+    if (retainThumbnailFailure && request.method() === "POST" &&
+        [ `/api/drafts/${draftId}/thumbnails`, `/api/drafts/${draftId}/thumbnails/main` ].includes(url.pathname)) {
+      const connection = new Database(path.join(dataDir!, "studio.db"), { readonly: true });
+      const row = connection.prepare("SELECT payload FROM draft_thumbnails WHERE draft_id = ?").get(draftId) as { payload: string };
+      connection.close();
+      const retained = JSON.parse(row.payload).slots.find((slot: { key: string }) => slot.key === "main");
+      const result = { key: "main", status: "failed", candidate: null, error: "mock_generation_failed", retained, baseRevision: null, revision: null };
+      if (url.pathname.endsWith("/main")) await route.fulfill({ json: result });
+      else await route.fulfill({ contentType: "text/event-stream", body: `event: slot\ndata: ${JSON.stringify(result)}\n\nevent: done\ndata: {}\n\n` });
       return;
     }
     if (url.pathname === `/api/drafts/${draftId}/thumbnails`) {
       if (request.method() === "POST") {
         thumbnailRequests++;
+        if (thumbnailRevisionRace || thumbnailOwnSaveRace) {
+          if (thumbnailOwnSaveRace) {
+            thumbnailRequestWaiting = true;
+            await new Promise<void>(resolve => { releaseThumbnailResult = resolve; });
+          }
+          const connection = new Database(path.join(dataDir!, "studio.db"));
+          if (thumbnailRevisionRace) connection.prepare("UPDATE drafts SET title = '다른 탭에서 저장한 최신 본문', revision = revision + 1 WHERE id = ?").run(draftId);
+          const { revision: baseRevision } = connection.prepare("SELECT revision FROM drafts WHERE id = ?").get(draftId) as { revision: number };
+          connection.prepare("UPDATE drafts SET selected_thumbnail_key = 'main', revision = revision + 1 WHERE id = ?").run(draftId);
+          const cache = connection.prepare("SELECT payload FROM draft_thumbnails WHERE draft_id = ?").get(draftId) as { payload: string };
+          connection.close();
+          const candidate = JSON.parse(cache.payload).slots.find((slot: { key: string }) => slot.key === "main").candidate;
+          await route.fulfill({ contentType: "text/event-stream", body: `event: slot\ndata: ${JSON.stringify({ key: "main", status: "done", candidate, baseRevision, revision: baseRevision + 1 })}\n\nevent: done\ndata: {}\n\n` });
+          return;
+        }
         const connection = new Database(path.join(dataDir!, "studio.db"), { readonly: true });
         thumbnailSavedTitle = (connection.prepare("SELECT title FROM drafts WHERE id = ?").get(draftId) as { title: string }).title;
         connection.close();
@@ -213,8 +297,37 @@ async function main() {
         editorialPosts++;
         await route.fulfill({ json: { job: editorialPollResult } });
       } else {
+        let fixture = editorialFixture;
+        if ("current" in fixture) {
+          const connection = new Database(path.join(dataDir!, "studio.db"));
+          const row = connection.prepare("SELECT title, meta_description, body_md, revision FROM drafts WHERE id = ?").get(draftId) as {
+            title: string | null; meta_description: string | null; body_md: string | null; revision: number;
+          };
+          const content = { title: row.title ?? "", metaDescription: row.meta_description ?? "", bodyMd: row.body_md ?? "" };
+          const hash = editorialContentHash(content);
+          const contextHash = editorialContextRace ? "fixture-context-before-race" : mockEditorialContextHash;
+          const bindReview = (review: unknown) => review && typeof review === "object" ? {
+            ...review, contentHash: hash, contextHash,
+            modelIdentity: { status: "unverified" },
+          } : null;
+          fixture = { ...fixture,
+            snapshot: { draftId, revision: row.revision, contentHash: hash, contextHash, ...content },
+            current: bindReview(fixture.current),
+            reviews: Array.isArray(fixture.reviews) ? fixture.reviews.map(bindReview) : undefined,
+          };
+          if (editorialSnapshotRace) {
+            connection.prepare("UPDATE drafts SET body_md = body_md || ?, revision = revision + 1 WHERE id = ?")
+              .run("\n\n평가 응답과 초안 조회 사이에 변경된 서버 본문입니다.", draftId);
+            releaseDraftRead?.();
+          }
+          if (editorialContextRace) {
+            mockEditorialContextHash = "fixture-context-changed";
+            releaseDraftRead?.();
+          }
+          connection.close();
+        }
         await delay(editorialDelay);
-        await route.fulfill({ status: editorialGetFails ? 503 : 200, json: editorialGetFails ? { error: "smoke_editorial_get_failed" } : editorialFixture }).catch(() => {});
+        await route.fulfill({ status: editorialGetFails ? 503 : 200, json: editorialGetFails ? { error: "smoke_editorial_get_failed" } : fixture }).catch(() => {});
       }
       return;
     }
@@ -232,6 +345,10 @@ async function main() {
     if (url.pathname === "/api/health") {
       opsRequests.add(url.pathname);
       await route.fulfill({ status: healthFails ? 503 : 200, json: { services: [{ id: "tistory", label: "티스토리", status: "ok", detail: "mock" }], fetchedAt: new Date().toISOString() } });
+      return;
+    }
+    if (request.method() === "GET" && url.pathname === `/api/ops/publish-failures/${diagnosticFailureId}/diagnostics/html`) {
+      await route.continue();
       return;
     }
     if (url.pathname.startsWith("/api/ops/") || url.pathname.startsWith("/api/gsc/")) {
@@ -313,6 +430,15 @@ async function main() {
       return;
     }
     await route.continue();
+  });
+
+  await step("diagnostic HTML is inert when opened in the browser", async () => {
+    const response = await page.goto(`${origin}/api/ops/publish-failures/${diagnosticFailureId}/diagnostics/html`);
+    assert.match(response!.headers()["content-type"], /^text\/plain/);
+    assert.equal(response!.headers()["x-content-type-options"], "nosniff");
+    assert.match(await page.locator("body").innerText(), /diagnostic-script-probe/);
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-diagnostic-script")), null);
+    assert.equal(diagnosticProbeRequests, 0);
   });
 
   await step("nullable draft fields load as empty local values without warnings or autosave", async () => {
@@ -485,6 +611,62 @@ async function main() {
     }
   });
 
+  await step("parallel initial reads cannot attach an old PASS to newer server content", async () => {
+    const pass = { ...editorialReview, verdict: "PASS", findings: [] };
+    editorialFixture = { current: pass, reviews: [pass], repair: null, job: null };
+    editorialSnapshotRace = true;
+    waitForEditorialSnapshot = new Promise<void>(resolve => { releaseDraftRead = resolve; });
+    await page.reload();
+    await page.getByLabel("본문 Markdown").waitFor();
+    const summary = page.locator("summary").filter({ hasText: "독립 편집 평가" });
+    await waitForText(summary, "검토 후 변경됨");
+    assert.match(await page.getByLabel("본문 Markdown").inputValue(), /초안 조회 사이에 변경된 서버 본문/);
+    assert.doesNotMatch(await summary.innerText(), /현재 본문 통과/);
+    editorialSnapshotRace = false;
+    editorialFixture = { current: pass, reviews: [pass], repair: null, job: null };
+    await page.reload();
+    await waitForText(summary, "현재 본문 통과");
+    await summary.click();
+    await page.getByText("모델 분리 미확인 · 새 컨텍스트", { exact: false }).waitFor();
+    await summary.click();
+  });
+
+  await step("evidence-only changes between initial reads invalidate PASS without a revision bump", async () => {
+    const pass = { ...editorialReview, verdict: "PASS", findings: [] };
+    editorialFixture = { current: pass, reviews: [pass], repair: null, job: null };
+    editorialContextRace = true;
+    waitForEditorialSnapshot = new Promise<void>(resolve => { releaseDraftRead = resolve; });
+    await page.reload();
+    await page.getByLabel("본문 Markdown").waitFor();
+    const summary = page.locator("summary").filter({ hasText: "독립 편집 평가" });
+    await waitForText(summary, "검토 후 변경됨");
+    assert.doesNotMatch(await summary.innerText(), /현재 본문 통과/);
+    editorialContextRace = false;
+    mockEditorialContextHash = "fixture-context";
+  });
+
+  await step("observed repair completion invalidates PASS before a delayed initial draft arrives", async () => {
+    const pass = { ...editorialReview, verdict: "PASS", findings: [] };
+    editorialFixture = { current: pass, reviews: [pass], repair: null, job: null };
+    holdDraftThroughRepair = true;
+    repairPolling = true;
+    repairComplete = true;
+    const completion = page.waitForResponse(response => new URL(response.url()).pathname === "/api/drafts/repair/jobs/456");
+    await page.reload();
+    await poll(() => Boolean(releaseInitialDraft), "initial draft was not held");
+    await (await completion).finished();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    holdDraftThroughRepair = false;
+    releaseInitialDraft?.();
+    await page.getByLabel("본문 Markdown").waitFor();
+    await page.getByRole("alert").filter({ hasText: "수리가 완료되었습니다" }).waitFor();
+    const summary = page.locator("summary").filter({ hasText: "독립 편집 평가" });
+    await waitForText(summary, "검토 후 변경됨");
+    assert.doesNotMatch(await summary.innerText(), /현재 본문 통과/);
+    repairPolling = false;
+    repairComplete = false;
+  });
+
   await step("editorial poll failure and completion retain edits without claiming a current PASS", async () => {
     const summary = page.locator("summary").filter({ hasText: "독립 편집 평가" });
     editorialFixture = { ...canaryEditorial, job: editorialPollResult };
@@ -589,8 +771,8 @@ async function main() {
     assert.equal(await page.locator("[data-article-image]").count(), 0, "regeneration must hide obsolete preview candidates");
     assert.equal(thumbnailSavedTitle, title, "regeneration started before latest draft save");
     await page.getByRole("button", { name: "생성 취소", exact: true }).click();
-    await page.getByText("생성 취소됨", { exact: true }).first().waitFor();
-    assert.equal(await page.getByText("생성 취소됨", { exact: true }).count(), 4);
+    await page.getByText("생성 취소됨. 서버에 저장된 이전 이미지", { exact: false }).waitFor();
+    await page.locator('[data-article-image="main"] img').waitFor();
     assert.equal(await page.getByText("최대 10분", { exact: true }).count(), 0);
     partialThumbnails = false;
     await page.reload();
@@ -989,6 +1171,186 @@ async function main() {
     assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
   });
 
+  await step("a committed but unacknowledged save still blocks reload after reverting to baseline", async () => {
+    await page.goto(`${origin}/edit/${draftId}`);
+    await page.getByLabel("글 제목").waitFor();
+    const baseline = await page.getByLabel("글 제목").inputValue();
+    holdSaveResponse = true;
+    saveResponseCommitted = false;
+    await page.getByLabel("글 제목").fill("응답이 지연된 저장");
+    await poll(() => saveResponseCommitted, "save did not reach the temporary database");
+    await page.getByLabel("글 제목").fill(baseline);
+    const dialogPromise = page.waitForEvent("dialog", { timeout: 5000 });
+    const reload = page.reload({ timeout: 5000 }).catch(() => null);
+    const dialog = await dialogPromise;
+    assert.equal(dialog.type(), "beforeunload");
+    await dialog.dismiss();
+    await reload;
+    assert.equal(await page.getByLabel("글 제목").inputValue(), baseline);
+    holdSaveResponse = false;
+    releaseSaveResponse?.();
+    await waitForSave(page, "저장됨");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, baseline);
+  });
+
+  await step("thumbnail completion cannot adopt another editor's content revision", async () => {
+    await page.goto(`${origin}/edit/${draftId}`);
+    await page.getByLabel("글 제목").waitFor();
+    const localTitle = await page.getByLabel("글 제목").inputValue();
+    thumbnailRevisionRace = true;
+    await page.getByRole("button", { name: "다시 생성", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "이미지 생성 중 다른 본문 저장" }).waitFor();
+    assert.equal(await page.getByLabel("글 제목").inputValue(), localTitle);
+    await page.getByLabel("태그", { exact: true }).fill("로컬 편집 유지");
+    await page.getByRole("button", { name: "저장", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "다른 저장이 먼저 반영" }).waitFor();
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, "다른 탭에서 저장한 최신 본문");
+    thumbnailRevisionRace = false;
+    page.once("dialog", dialog => { void dialog.accept(); });
+    await page.reload();
+    await page.getByLabel("글 제목").waitFor();
+  });
+
+  await step("thumbnail acknowledgement waits for this editor's delayed save response", async () => {
+    await page.goto(`${origin}/edit/${draftId}`);
+    await page.getByLabel("글 제목").waitFor();
+    thumbnailOwnSaveRace = true;
+    thumbnailRequestWaiting = false;
+    await page.getByRole("button", { name: "다시 생성", exact: true }).click();
+    await poll(() => thumbnailRequestWaiting, "thumbnail request did not start");
+    holdSaveResponse = true;
+    saveResponseCommitted = false;
+    await page.getByLabel("글 제목").fill("이미지 생성 중 이 탭에서 저장한 제목");
+    await poll(() => saveResponseCommitted, "local save was not committed");
+    await page.getByRole("button", { name: "저장", exact: true }).click();
+    const responsePromise = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === `/api/drafts/${draftId}/thumbnails`);
+    releaseThumbnailResult?.();
+    await (await responsePromise).finished();
+    await delay(100);
+    assert.equal(await page.getByRole("alert").filter({ hasText: "이미지 생성 중 다른 본문 저장" }).count(), 0);
+    holdSaveResponse = false;
+    releaseSaveResponse?.();
+    await page.getByRole("button", { name: "다시 생성", exact: true }).waitFor();
+    await page.getByRole("button", { name: "저장", exact: true }).waitFor();
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).selected_thumbnail_key, "main");
+    thumbnailOwnSaveRace = false;
+    const title = "이미지 응답 확인 후에도 충돌 없이 저장";
+    await page.getByLabel("글 제목").fill(title);
+    await waitForSave(page, "저장되지 않은 변경");
+    await waitForSave(page, "저장됨");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, title);
+  });
+
+  await step("leaving invalidates AI results before the final save and slow navigation", async () => {
+    await page.goto(`${origin}/edit/${draftId}`);
+    await page.getByLabel("본문 Markdown").waitFor();
+    const body = await page.getByLabel("본문 Markdown").inputValue();
+    await page.getByLabel("본문 Markdown").evaluate(element => {
+      const textarea = element as HTMLTextAreaElement;
+      textarea.focus();
+      textarea.select();
+    });
+    assistRequested = false;
+    await page.getByRole("button", { name: "쉽게", exact: true }).click();
+    await poll(() => assistRequested, "assist request was not observed");
+    const aborted = page.waitForEvent("requestfailed", { predicate: request => new URL(request.url()).pathname.endsWith("/assist"), timeout: 5000 });
+    holdHomeNavigation = true;
+    homeNavigationStarted = false;
+    await page.getByRole("button", { name: "뒤로", exact: true }).click();
+    try {
+      await aborted;
+      await poll(() => homeNavigationStarted, "destination transition was not delayed");
+      releaseAssist?.();
+      assert.equal(await page.getByLabel("본문 Markdown").inputValue(), body);
+      assert.equal(await page.getByLabel("본문 Markdown").evaluate(element => Boolean(element.closest("[inert]"))), true);
+    } finally {
+      holdHomeNavigation = false;
+      releaseHomeNavigation?.();
+      releaseAssist?.();
+    }
+    await page.waitForURL(origin + "/");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).body_md, body);
+  });
+
+  await step("cancelling a slow navigation back to this editor unlocks editing", async () => {
+    await page.goto(`${origin}/edit/${draftId}`);
+    await page.getByLabel("글 제목").waitFor();
+    await page.evaluate(() => { window.location.hash = "cancel-navigation"; });
+    await page.waitForURL(`${origin}/edit/${draftId}#cancel-navigation`);
+    holdHomeNavigation = true;
+    homeNavigationStarted = false;
+    await page.getByRole("button", { name: "뒤로", exact: true }).click();
+    try {
+      await poll(() => homeNavigationStarted, "destination was not delayed");
+      await page.evaluate(() => history.back());
+      await page.waitForURL(`${origin}/edit/${draftId}`);
+      await page.getByLabel("글 제목").fill("이동 취소 후 다시 편집");
+    } finally {
+      holdHomeNavigation = false;
+      releaseHomeNavigation?.();
+    }
+    await waitForSave(page, "저장됨");
+    assert.equal(new URL(page.url()).pathname, `/edit/${draftId}`);
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, "이동 취소 후 다시 편집");
+  });
+
+  await step("same-editor fragment traversal with a noncanonical ID unlocks editing", async () => {
+    const editorUrl = `${origin}/edit/0${draftId}`;
+    await page.goto(editorUrl);
+    await page.getByLabel("글 제목").waitFor();
+    await page.evaluate(() => { window.location.hash = "noncanonical"; });
+    await page.waitForURL(editorUrl + "#noncanonical");
+    await page.getByLabel("글 제목").fill("다른 URL 표기에서도 저장");
+    const flushed = page.waitForResponse(response => response.request().method() === "PATCH" && new URL(response.url()).pathname === `/api/drafts/${draftId}`);
+    await page.evaluate(() => history.back());
+    await flushed;
+    await page.waitForURL(editorUrl);
+    await page.getByLabel("글 제목").fill("같은 편집 화면에서 계속 저장");
+    await waitForSave(page, "저장되지 않은 변경");
+    await waitForSave(page, "저장됨");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, "같은 편집 화면에서 계속 저장");
+  });
+
+  await step("multiple action waiters share the latest draft save without self-conflicts", async () => {
+    editorialFixture = { current: null, reviews: [], repair: null, job: null };
+    editorialPollFails = false;
+    editorialPollResult = { id: 789, status: "running", progress: null, result: null, error: null };
+    await page.goto(`${origin}/edit/${draftId}`);
+    await page.getByLabel("글 제목").waitFor();
+    await page.locator("details").filter({ hasText: "독립 편집 평가 · 발행 필수 아님" }).locator("summary").click();
+    await page.getByLabel("글 제목").fill("먼저 저장할 대기열 제목");
+    await waitForSave(page, "자동 저장 중");
+    await page.getByLabel("글 제목").fill("여러 작업이 공유할 최신 제목");
+    const beforePatches = draftPatchRequests;
+    const beforePosts = editorialPosts;
+    await page.getByRole("button", { name: "독립 평가 실행", exact: true }).evaluate(element => {
+      const button = element as HTMLButtonElement;
+      button.click(); button.click(); button.click();
+    });
+    await poll(() => editorialPosts >= beforePosts + 3, "waiting actions did not resume");
+    await waitForSave(page, "저장됨");
+    assert.equal(draftPatchRequests, beforePatches + 1, "waiters created redundant or concurrent saves");
+    assert.equal((await page.request.get(`${origin}/api/drafts/${draftId}`).then(r => r.json())).title, "여러 작업이 공유할 최신 제목");
+  });
+
+  for (const mode of ["all", "single"]) {
+    await step(`failed ${mode} regeneration keeps the retained image visible without claiming success`, async () => {
+      const connection = new Database(path.join(dataDir!, "studio.db"));
+      connection.prepare("UPDATE drafts SET selected_thumbnail_key = 'main' WHERE id = ?").run(draftId);
+      connection.close();
+      await page.goto(`${origin}/edit/${draftId}`);
+      const image = page.locator('[data-article-image="main"] img');
+      await image.waitFor();
+      const source = await image.getAttribute("src");
+      retainThumbnailFailure = true;
+      if (mode === "all") await page.getByRole("button", { name: "다시 생성", exact: true }).click();
+      else await page.getByRole("button", { name: /대표.*다시 생성/ }).click();
+      await page.getByText("이전 이미지를 유지합니다.", { exact: false }).waitFor();
+      assert.equal(await image.getAttribute("src"), source);
+      retainThumbnailFailure = false;
+    });
+  }
+
   await step("route not-found boundaries", async () => {
     await page.goto(`${origin}/edit/999999999`);
     await page.getByRole("heading", { name: "초안을 찾을 수 없습니다" }).waitFor();
@@ -998,6 +1360,11 @@ async function main() {
   });
 
   assert.deepEqual(networkViolations, [], `requests escaped isolated server/mocks: ${networkViolations.join(", ")}`);
+  const serverViolations = await readFile(path.join(dataDir, "blocked-network.log"), "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  assert.equal(serverViolations, "", "test server attempted an external service call");
   console.log(process.argv.includes("--history-only") ? "History browser smoke test passed." : "Browser smoke test passed.");
 }
 
@@ -1045,6 +1412,10 @@ async function seedDatabase(directory: string): Promise<number> {
   connection
     .prepare("INSERT INTO draft_thumbnails (draft_id, payload) VALUES (?, ?)")
     .run(draftId, JSON.stringify(payload));
+  const diagnosticsDir = path.join(directory, "failures", "smoke-diagnostic");
+  await mkdir(diagnosticsDir, { recursive: true });
+  await writeFile(path.join(diagnosticsDir, "page.html"), '<!doctype html><script>document.documentElement.setAttribute("data-diagnostic-script", "executed");fetch("/api/diagnostic-script-probe")</script>');
+  diagnosticFailureId = Number(connection.prepare("INSERT INTO publish_failures (draft_id, topic_id, error, diagnostics_dir) VALUES (?, ?, 'synthetic diagnostic', ?)").run(draftId, Number(topic.lastInsertRowid), diagnosticsDir).lastInsertRowid);
   closeDb();
   assert.equal(path.dirname(path.join(directory, "studio.db")), directory);
   return draftId;
@@ -1054,17 +1425,21 @@ function startServer(
   port: number,
   directory: string,
   nextDistDir: string,
-  tsconfigPath: string
+  tsconfigPath: string,
+  command: "dev" | "build" | "start" = "dev"
 ): ChildProcess {
   const nextBin = path.join(ROOT, "node_modules", "next", "dist", "bin", "next");
-  const child = spawn(process.execPath, [nextBin, "dev", "-H", HOST, "-p", String(port)], {
+  const child = spawn(process.execPath, [nextBin, command, ...(command === "build" ? [] : ["-H", HOST, "-p", String(port)])], {
     cwd: ROOT,
     detached: process.platform !== "win32",
     env: {
-      ...process.env,
+      ...isolatedTestEnv(directory),
+      NODE_ENV: command === "dev" ? "test" : "production",
       TISTORY_DATA_DIR: directory,
       TISTORY_E2E_DIST_DIR: nextDistDir,
       TISTORY_E2E_TSCONFIG: tsconfigPath,
+      NODE_OPTIONS: `--import=${pathToFileURL(path.join(ROOT, "scripts/test-network-guard.mjs")).href}`,
+      TISTORY_TEST_NETWORK_LOG: path.join(directory, "blocked-network.log"),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

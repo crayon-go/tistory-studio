@@ -271,6 +271,7 @@ export function contentQualityChecks(input: ContentQualityInput): ContentQuality
     bodyMd: body,
     finalLead: lead,
     evidenceBundle: input.evidence_bundle,
+    collectionErrors: input.collection_errors,
     strict: input.content_policy_version === CONTENT_POLICY_VERSION,
   });
   for (const finding of safety.findings) {
@@ -296,6 +297,7 @@ export function contentQualityChecks(input: ContentQualityInput): ContentQuality
 
 function safetyLabel(code: string): string {
   const labels: Record<string, string> = {
+    critical_official_evidence_incomplete: "필수 근거 수집",
     unsupported_experience: "경험 근거",
     unsupported_price: "가격 근거",
     unsupported_version: "버전 근거",

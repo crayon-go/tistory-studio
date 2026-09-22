@@ -50,6 +50,7 @@ interface DraftFull {
   quality_state: "BLOCK" | "PASSED" | "PASSED_WITH_WARNINGS" | "RESEARCH_REQUIRED" | "REJECTED" | null;
   quality_reasons: string | null;
   editorial_policy_version: string | null;
+  editorial_context_hash: string | null;
 }
 
 interface RepairJobView {
@@ -67,6 +68,9 @@ interface EditorialReviewView {
   rubricVersion: string;
   modelId: string;
   independenceMode: "independent_model" | "same_model_fresh_context";
+  modelIdentity: { status: "same_model" | "different_model" | "unverified" };
+  contentHash: string;
+  contextHash: string | null;
   scores: Record<"taskCompletion" | "factualDiscipline" | "titleAlignment" | "nonDeveloperFit" | "naturalness" | "structure", number>;
   findings: { code: string; severity: "warn" | "block"; detail: string; location?: string }[];
   verdict: "PASS" | "REPAIRABLE" | "RESEARCH_REQUIRED" | "REJECTED";
@@ -84,6 +88,10 @@ interface EditorialJobView {
 }
 
 interface EditorialDetail {
+  snapshot?: {
+    draftId: number; revision: number; contentHash: string; contextHash: string | null;
+    title: string; metaDescription: string; bodyMd: string;
+  };
   current: EditorialReviewView | null;
   reviews?: EditorialReviewView[];
   repair: { outcome: string; reasons: string[] } | null;
@@ -124,17 +132,21 @@ export function EditorClient({ id }: { id: string }) {
   const [repairJob, setRepairJob] = useState<RepairJobView | null>(null);
   const [editorial, setEditorial] = useState<EditorialDetail | null>(null);
   const [editorialLoadError, setEditorialLoadError] = useState<string | null>(null);
-  const [editorialSnapshot, setEditorialSnapshot] = useState<string | null>(null);
+  const [editorialInvalidated, setEditorialInvalidated] = useState(false);
   const [refreshTaskId, setRefreshTaskId] = useState<number | null>(null);
   const [refreshTaskMessage, setRefreshTaskMessage] = useState<string | null>(null);
   const [refreshTaskUpdating, setRefreshTaskUpdating] = useState<string | null>(null);
   const thumbAbortRef = useRef<AbortController | null>(null);
+  const assistAbortRef = useRef<AbortController | null>(null);
+  const navigationPendingRef = useRef(false);
+  const editorPathRef = useRef("");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const loadedRef = useRef(false);
   const revisionRef = useRef(0);
   const lastSavedContentRef = useRef("");
   const draftRef = useRef<DraftFull | null>(null);
   const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const thumbnailAcknowledgementRef = useRef<Promise<void> | null>(null);
   const saveAbortRef = useRef<AbortController | null>(null);
   const saveStatusRef = useRef<SaveStatus>("clean");
   draftRef.current = draft;
@@ -164,9 +176,14 @@ export function EditorClient({ id }: { id: string }) {
       ? hardBlocks.map((check) => `${check.label}: ${check.detail}`).join(" · ")
       : `필수 조건 충족 · 권고 ${qualityWarnings}개 확인 · 최종 검증은 서버에서 진행합니다.`;
 
-  const editorialCurrent = editorialSnapshot === editorialContent(draft)
+  const editorialCurrent = !editorialInvalidated && Boolean(draft && editorial?.snapshot &&
+      editorial.snapshot.draftId === draft.id &&
+      JSON.stringify([editorial.snapshot.title, editorial.snapshot.metaDescription, editorial.snapshot.bodyMd]) === editorialContent(draft))
     && Boolean(editorial?.current)
-    && (editorial?.current?.draftRevision ?? Infinity) <= (draft?.revision ?? -1)
+    && Boolean(editorial?.current?.contextHash)
+    && editorial?.current?.contextHash === draft?.editorial_context_hash
+    && editorial?.current?.contextHash === editorial?.snapshot?.contextHash
+    && editorial?.current?.contentHash === editorial?.snapshot?.contentHash
     && (!editorial?.reviews?.length || editorial.reviews[0].id === editorial.current?.id);
   const editorialStatus = describeEditorialStatus(editorial, editorialCurrent, editorialLoadError);
 
@@ -179,6 +196,9 @@ export function EditorClient({ id }: { id: string }) {
     let cancelled = false;
     const loadAbort = new AbortController();
     lifecycleRef.current = loadAbort;
+    navigationPendingRef.current = false;
+    editorPathRef.current = window.location.pathname;
+    setLeaving(false);
     loadedRef.current = false;
     setDraft(null);
     setLoadError(null);
@@ -187,7 +207,7 @@ export function EditorClient({ id }: { id: string }) {
     setAdPreviewState("loading");
     setEditorial(null);
     setEditorialLoadError(null);
-    setEditorialSnapshot(null);
+    setEditorialInvalidated(false);
     setRepairJob(null);
     setActionMessage(null);
     setAssistResult(null);
@@ -211,8 +231,6 @@ export function EditorClient({ id }: { id: string }) {
           revisionRef.current = d.revision;
           lastSavedContentRef.current = serializeDraft(d);
           setDraft(d);
-          // Bind reviews to the loaded content, never to edits made while GET is pending.
-          setEditorialSnapshot(editorialContent(d));
           setSavedAt(parseDbDate(d.auto_saved_at ?? d.updated_at));
           loadedRef.current = true;
         }
@@ -260,7 +278,11 @@ export function EditorClient({ id }: { id: string }) {
     fetchJson<EditorialDetail>(`/api/drafts/${id}/editorial`, { signal: loadAbort.signal })
       .then((data: EditorialDetail) => {
         if (cancelled) return;
-        if (!data || typeof data !== "object" || !("current" in data) || !("repair" in data) || !("job" in data)) {
+        const snapshot = data?.snapshot;
+        if (!data || typeof data !== "object" || !("current" in data) || !("repair" in data) || !("job" in data) ||
+            !snapshot || snapshot.draftId !== Number(id) || !Number.isInteger(snapshot.revision) ||
+            !/^[a-f0-9]{64}$/.test(snapshot.contentHash) ||
+            typeof snapshot.title !== "string" || typeof snapshot.metaDescription !== "string" || typeof snapshot.bodyMd !== "string") {
           throw new Error("편집 평가 조회 응답 형식이 올바르지 않습니다.");
         }
         setEditorial(data);
@@ -286,6 +308,7 @@ export function EditorClient({ id }: { id: string }) {
       loadAbort.abort();
       saveAbortRef.current?.abort();
       thumbAbortRef.current?.abort();
+      assistAbortRef.current?.abort();
     };
   }, [id]);
 
@@ -337,47 +360,68 @@ export function EditorClient({ id }: { id: string }) {
     return () => clearTimeout(timer);
   }, [draft, id, saveCycle]);
 
+  const unsafeToLeave = useEffectEvent(() => Boolean(loadedRef.current && draftRef.current && (
+    saveInFlightRef.current ||
+    serializeDraft(draftRef.current) !== lastSavedContentRef.current ||
+    saveStatusRef.current === "error" || saveStatusRef.current === "conflict" ||
+    (assistAbortRef.current && !assistAbortRef.current.signal.aborted) ||
+    (thumbAbortRef.current && !thumbAbortRef.current.signal.aborted)
+  )));
+
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!draftRef.current) return;
-      if (
-        serializeDraft(draftRef.current) !== lastSavedContentRef.current ||
-        saveStatus === "error" ||
-        saveStatus === "conflict"
-      ) {
-        event.preventDefault();
-      }
+      if (unsafeToLeave()) event.preventDefault();
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [saveStatus]);
+  }, []);
 
-  const saveBeforeHistoryNavigation = useEffectEvent(async () => {
+  function beginLeaving() {
+    navigationPendingRef.current = true;
+    assistAbortRef.current?.abort();
+    thumbAbortRef.current?.abort();
     setLeaving(true);
+  }
+
+  const saveBeforeHistoryNavigation = useEffectEvent(async (destination: string) => {
+    beginLeaving();
+    let saved = false;
     try {
-      return await saveLatest();
+      saved = await saveLatest();
+      return saved;
     } finally {
+      // Same-editor fragment/query traversals do not unmount this component.
+      if (!saved || new URL(destination).pathname === editorPathRef.current) {
+        navigationPendingRef.current = false;
+        setLeaving(false);
+      }
+    }
+  });
+
+  const settleRetainedEditor = useEffectEvent((destination: string) => {
+    if (new URL(destination).pathname === editorPathRef.current) {
+      navigationPendingRef.current = false;
       setLeaving(false);
     }
   });
 
   useEffect(() => registerHistorySaveGuard({
-    hasPendingChanges: () => Boolean(loadedRef.current && draftRef.current && (
-      saveInFlightRef.current ||
-      serializeDraft(draftRef.current) !== lastSavedContentRef.current ||
-      saveStatusRef.current === "error" || saveStatusRef.current === "conflict"
-    )),
-    save: () => saveBeforeHistoryNavigation(),
+    hasPendingChanges: () => unsafeToLeave(),
+    save: (destination) => saveBeforeHistoryNavigation(destination),
+    onNavigate: (destination) => settleRetainedEditor(destination),
   }), [id]);
 
   async function persistDraft(payload: DraftFull, autoSave: boolean, snapshot: boolean) {
-    if (saveInFlightRef.current) {
+    while (saveInFlightRef.current || thumbnailAcknowledgementRef.current) {
       if (autoSave) return false;
-      if (!(await saveInFlightRef.current)) return false;
+      if (saveInFlightRef.current && !(await saveInFlightRef.current)) return false;
+      if (thumbnailAcknowledgementRef.current) await thumbnailAcknowledgementRef.current;
       payload = draftRef.current ?? payload;
     }
 
     const serialized = serializeDraft(payload);
+    if (!snapshot && serialized === lastSavedContentRef.current &&
+        saveStatusRef.current !== "error" && saveStatusRef.current !== "conflict") return true;
     const abort = new AbortController();
     saveAbortRef.current = abort;
     const request = (async () => {
@@ -470,20 +514,22 @@ export function EditorClient({ id }: { id: string }) {
   }
 
   async function goBack() {
-    if (leaving) return;
-    setLeaving(true);
+    if (navigationPendingRef.current) return;
+    beginLeaving();
     if (await saveLatest()) router.push("/");
-    else setLeaving(false);
+    else { navigationPendingRef.current = false; setLeaving(false); }
   }
 
   // "발행" → 발행대기(ready) 상태로 전환. 실제 티스토리 업로드는
   // 메인 페이지의 "예약 발행 실행"이 일괄 처리한다.
   async function startPublish() {
-    if (!draft || publishing || !canMoveToReady) return;
+    if (!draft || publishing || navigationPendingRef.current || !canMoveToReady) return;
     if (!draft.selected_thumbnail_key) {
       alert("대표 이미지를 먼저 생성·선택해주세요.");
       return;
     }
+    beginLeaving();
+    let navigating = false;
     setPublishing(true);
     try {
       if (!(await saveLatest())) return;
@@ -494,11 +540,12 @@ export function EditorClient({ id }: { id: string }) {
         return;
       }
       // 메인으로 이동 — 발행대기 섹션에서 확인.
-      if (await saveLatest()) router.push("/");
+      if (await saveLatest()) { navigating = true; router.push("/"); }
     } catch (err) {
       setActionMessage(`발행대기 전환 실패: ${String(err)}`);
     } finally {
       setPublishing(false);
+      if (!navigating) { navigationPendingRef.current = false; setLeaving(false); }
     }
   }
 
@@ -524,6 +571,7 @@ export function EditorClient({ id }: { id: string }) {
       }))
     );
 
+    let failed = false;
     try {
       const res = await fetch(`/api/drafts/${id}/thumbnails`, {
         method: "POST",
@@ -542,21 +590,12 @@ export function EditorClient({ id }: { id: string }) {
             status: "done" | "failed";
             candidate: ThumbnailCandidate | null;
             error: string | null;
+            retained?: SlotState | null;
+            baseRevision: number | null;
             revision: number | null;
           };
-          if (typeof p.revision === "number") acceptServerThumbnail(p.key, p.revision);
-          setSlots((prev) =>
-            (prev ?? []).map((s) =>
-              s.key === p.key
-                ? {
-                    ...s,
-                    status: p.status,
-                    candidate: p.candidate ?? undefined,
-                    error: p.error ?? undefined,
-                  }
-                : s
-            )
-          );
+          if (typeof p.revision === "number") await acceptServerThumbnail(p.key, p.revision, p.baseRevision);
+          showThumbnailResult(p);
         } else if (ev === "error") {
           const e = data as { message: string };
           throw new Error(e.message);
@@ -564,12 +603,14 @@ export function EditorClient({ id }: { id: string }) {
         // "done"·"init" 등 다른 이벤트는 무시
       }
     } catch (err) {
+      failed = true;
       if (err instanceof Error && err.name === "AbortError") return;
       setThumbError(err instanceof Error ? err.message : String(err));
     } finally {
       setSlots((prev) => prev?.map((slot) => slot.status === "pending"
         ? { ...slot, status: "failed", error: abort.signal.aborted ? "생성이 취소되었습니다." : "생성이 완료되지 않았습니다. 다시 시도해주세요." }
         : slot) ?? null);
+      if (failed || abort.signal.aborted) await reloadThumbnailCache(abort.signal.aborted);
       if (thumbAbortRef.current === abort) thumbAbortRef.current = null;
       setThumbLoading(false);
     }
@@ -597,7 +638,10 @@ export function EditorClient({ id }: { id: string }) {
       request: (signal) => fetchJson<RepairJobView>(`/api/drafts/repair/jobs/${jobId}`, { signal }),
       onValue: (job) => {
         setRepairJob(job);
-        if (job.status === "succeeded") setActionMessage("수리가 완료되었습니다. 현재 편집은 유지됩니다. 서버 결과는 이 글을 새 탭에서 열어 확인하세요.");
+        if (job.status === "succeeded") {
+          setEditorialInvalidated(true);
+          setActionMessage("수리가 완료되었습니다. 현재 편집은 유지됩니다. 서버 결과는 이 글을 새 탭에서 열어 확인하세요.");
+        }
         if (job.status === "failed") setActionMessage(`수리 실패: ${job.error}`);
       },
       shouldContinue: (job) => job.status === "pending" || job.status === "running",
@@ -656,6 +700,7 @@ export function EditorClient({ id }: { id: string }) {
   async function regenerateSlot(key: SlotKey) {
     if (thumbLoading) return;
     setThumbLoading(true);
+    setThumbError(null);
     const abort = new AbortController();
     thumbAbortRef.current = abort;
     if (!(await saveLatest()) || abort.signal.aborted) {
@@ -672,6 +717,7 @@ export function EditorClient({ id }: { id: string }) {
           : s
       )
     );
+    let failed = false;
     try {
       const res = await fetch(`/api/drafts/${id}/thumbnails/${key}`, {
         method: "POST",
@@ -682,23 +728,15 @@ export function EditorClient({ id }: { id: string }) {
         status: "done" | "failed";
         candidate: ThumbnailCandidate | null;
         error: string | null;
+        retained?: SlotState | null;
+        baseRevision: number | null;
         revision: number | null;
       };
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      if (typeof data.revision === "number") acceptServerThumbnail(key, data.revision);
-      setSlots((prev) =>
-        (prev ?? []).map((s) =>
-          s.key === key
-            ? {
-                ...s,
-                status: data.status,
-                candidate: data.candidate ?? undefined,
-                error: data.error ?? undefined,
-              }
-            : s
-        )
-      );
+      if (typeof data.revision === "number") await acceptServerThumbnail(key, data.revision, data.baseRevision);
+      showThumbnailResult(data);
     } catch (err) {
+      failed = true;
       setSlots((prev) =>
         (prev ?? []).map((s) =>
           s.key === key
@@ -711,8 +749,22 @@ export function EditorClient({ id }: { id: string }) {
         )
       );
     } finally {
+      if (failed || abort.signal.aborted) await reloadThumbnailCache(abort.signal.aborted);
       if (thumbAbortRef.current === abort) thumbAbortRef.current = null;
       setThumbLoading(false);
+    }
+  }
+
+  async function reloadThumbnailCache(cancelled: boolean) {
+    const signal = lifecycleRef.current?.signal;
+    if (!signal || signal.aborted) return;
+    try {
+      const cached = await fetchJson<{ slots: SlotState[] | null }>(`/api/drafts/${id}/thumbnails`, { signal, cache: "no-store" });
+      if (signal.aborted) return;
+      setSlots(cached.slots);
+      if (cancelled) setThumbError("생성 취소됨. 서버에 저장된 이전 이미지와 완료된 이미지를 다시 불러왔습니다.");
+    } catch {
+      if (!signal.aborted) setThumbError("저장된 이미지 상태를 다시 확인하지 못했습니다. 새로고침 후 확인해주세요.");
     }
   }
 
@@ -721,22 +773,53 @@ export function EditorClient({ id }: { id: string }) {
     setDraft({ ...draft, selected_thumbnail_key: key });
   }
 
-  function acceptServerThumbnail(key: string, revision: number) {
-    revisionRef.current = revision;
-    const baseline = parseSerializedDraft(lastSavedContentRef.current);
-    if (baseline) {
-      baseline.selected_thumbnail_key = key;
-      lastSavedContentRef.current = JSON.stringify(baseline);
+  function showThumbnailResult(result: {
+    key: SlotKey; status: "done" | "failed"; candidate: ThumbnailCandidate | null;
+    error: string | null; retained?: SlotState | null;
+  }) {
+    const retained = result.status === "failed" && result.retained?.key === result.key &&
+      result.retained.status === "done" && result.retained.candidate ? result.retained : null;
+    setSlots(current => (current ?? []).map(slot => slot.key === result.key
+      ? retained ?? { ...slot, status: result.status, candidate: result.candidate ?? undefined, error: result.error ?? undefined }
+      : slot));
+    if (retained) setThumbError(`이미지 재생성 실패: 이전 이미지를 유지합니다. ${result.error ?? "생성을 완료하지 못했습니다."}`);
+  }
+
+  async function acceptServerThumbnail(key: string, revision: number, baseRevision: number | null | undefined) {
+    // Reconcile an already-received thumbnail after the current PATCH but
+    // before queued PATCHes, which must use its acknowledged revision.
+    const pendingSave = saveInFlightRef.current;
+    const previous = thumbnailAcknowledgementRef.current;
+    const acknowledgement = (async () => {
+      if (previous) await previous;
+      if (pendingSave && !(await pendingSave)) return;
+      if (navigationPendingRef.current || saveStatusRef.current === "conflict" || revision <= revisionRef.current) return;
+      if (baseRevision !== revisionRef.current || revision !== baseRevision + 1) {
+        saveStatusRef.current = "conflict";
+        setSaveStatus("conflict");
+        setSaveMessage("이미지 생성 중 다른 본문 저장이 반영되었습니다. 현재 편집을 보존하고 새로고침 후 서버 내용을 확인해주세요.");
+        return;
+      }
+      revisionRef.current = revision;
+      const baseline = parseSerializedDraft(lastSavedContentRef.current);
+      if (baseline) {
+        baseline.selected_thumbnail_key = key;
+        lastSavedContentRef.current = JSON.stringify(baseline);
+      }
+      if (draftRef.current) draftRef.current = { ...draftRef.current, selected_thumbnail_key: key, revision };
+      setDraft((current) => current ? { ...current, selected_thumbnail_key: key, revision } : current);
+    })();
+    thumbnailAcknowledgementRef.current = acknowledgement;
+    try {
+      await acknowledgement;
+    } finally {
+      if (thumbnailAcknowledgementRef.current === acknowledgement) thumbnailAcknowledgementRef.current = null;
+      setSaveCycle(value => value + 1);
     }
-    setDraft((current) =>
-      current
-        ? { ...current, selected_thumbnail_key: key, revision }
-        : current
-    );
   }
 
   async function assist(action: string) {
-    if (!draft || assistLoading) return;
+    if (!draft || assistLoading || navigationPendingRef.current) return;
     const textarea = textareaRef.current;
     const start = textarea?.selectionStart ?? 0;
     const end = textarea?.selectionEnd ?? 0;
@@ -748,7 +831,10 @@ export function EditorClient({ id }: { id: string }) {
     setAssistLoading(action);
     setAssistResult(null);
     const snapshot = draft.body_md;
-    const signal = lifecycleRef.current?.signal;
+    const abort = new AbortController();
+    assistAbortRef.current = abort;
+    const signal = lifecycleRef.current
+      ? AbortSignal.any([lifecycleRef.current.signal, abort.signal]) : abort.signal;
     try {
       const res = await fetch(`/api/drafts/${id}/assist`, {
         method: "POST",
@@ -758,7 +844,7 @@ export function EditorClient({ id }: { id: string }) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "AI 보조 실패");
-      if (signal?.aborted) return;
+      if (signal.aborted || navigationPendingRef.current) return;
       if (typeof data.result !== "string") throw new Error("AI 응답에 결과가 없습니다.");
       if (draftRef.current?.body_md !== snapshot) {
         setAssistResult(data.result);
@@ -773,6 +859,7 @@ export function EditorClient({ id }: { id: string }) {
     } catch (err) {
       if (!signal?.aborted) setActionMessage(`AI 보조 실패: ${String(err)}`);
     } finally {
+      if (assistAbortRef.current === abort) assistAbortRef.current = null;
       setAssistLoading(null);
     }
   }
@@ -1269,7 +1356,7 @@ function EditorialPanel({
           <h2 className="text-base font-black">독립 편집 평가 · 발행 필수 아님</h2>
           <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-300">
             {review
-              ? `${review.verdict} · 신뢰도 ${(review.confidence * 100).toFixed(0)}% · ${review.independenceMode === "independent_model" ? "별도 모델" : "새 컨텍스트"}`
+              ? `${review.verdict} · 신뢰도 ${(review.confidence * 100).toFixed(0)}% · ${review.modelIdentity?.status === "different_model" ? "별도 모델 확인" : review.modelIdentity?.status === "same_model" ? "같은 모델 · 새 컨텍스트" : "모델 분리 미확인 · 새 컨텍스트"}`
               : status.label}
           </p>
         </div>

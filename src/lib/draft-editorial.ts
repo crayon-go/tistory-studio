@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import { insertDraftContentAudit } from "./content-audit-store";
 import { CONTENT_POLICY_VERSION, parseEvidenceBundle } from "./content-policy";
 import { db } from "./db";
@@ -7,10 +8,13 @@ import {
   runEditorialReview,
   type EditorialReviewDependencies,
   type EditorialReviewResult,
+  type EditorialModelIdentity,
 } from "./editorial-review";
 import {
   EDITORIAL_RUBRIC_VERSION,
+  EDITORIAL_SCORE_KEYS,
   editorialContentHash,
+  normalizeEditorialEvaluation,
   type EditorialEvaluation,
   type EditorialIndependenceMode,
   type EditorialVerdict,
@@ -43,6 +47,9 @@ export interface EditorialReviewView {
   rubricVersion: string;
   modelId: string;
   independenceMode: EditorialIndependenceMode;
+  modelIdentity: EditorialModelIdentity;
+  contentHash: string;
+  contextHash: string | null;
   scores: EditorialEvaluation["scores"];
   findings: EditorialEvaluation["findings"];
   verdict: EditorialVerdict;
@@ -56,30 +63,53 @@ export class DraftEditorialConflictError extends Error {}
 export async function reviewDraft(
   payload: DraftEditorialPayload,
   dependencies: EditorialReviewDependencies = defaultEditorialReviewDependencies,
-  options: { signal?: AbortSignal; jobId?: number; progress?: JobHandlerContext["progress"] } = {}
+  options: { signal?: AbortSignal; jobId?: number; leaseToken?: string; progress?: JobHandlerContext["progress"] } = {}
 ): Promise<DraftEditorialOutcome> {
   const conn = db();
+  const assertActive = () => {
+    options.signal?.throwIfAborted();
+    if (options.jobId !== undefined && (!options.leaseToken || !conn.prepare(
+      `SELECT 1 FROM jobs WHERE id = ? AND queue_version = 1 AND status = 'running'
+         AND lease_token = ? AND lease_expires_at_ms > ? AND cancel_requested_at_ms IS NULL`
+    ).get(options.jobId, options.leaseToken, Date.now()))) {
+      throw new NonRetryableJobError("editorial job cancelled or lease lost");
+    }
+  };
+  const progress = (value: Parameters<JobHandlerContext["progress"]>[0]) => {
+    const accepted = options.progress?.(value);
+    options.signal?.throwIfAborted();
+    if (accepted === false) throw new NonRetryableJobError("editorial job cancelled or lease lost");
+  };
+  assertActive();
   const source = loadSource(conn, payload.draftId, payload.expectedRevision);
   if (!source) throw new DraftEditorialConflictError("draft revision changed or current-policy audit missing");
-  options.progress?.({ percent: 10, message: "독립 편집 평가", detail: { phase: "reviewing", draftId: payload.draftId } });
+  progress({ percent: 10, message: "독립 편집 평가", detail: { phase: "reviewing", draftId: payload.draftId } });
+  assertActive();
   const result = await runEditorialReview({
     content: { title: source.title, metaDescription: source.meta_description ?? "", bodyMd: source.body_md ?? "" },
     context: {
       intendedReader: source.reader_problem || "개발 경험이 없는 IT/AI 관심 독자",
       searchIntent: source.search_intent || source.keyword || source.topic_title,
       evidenceBundle: source.evidence,
+      collectionErrors: source.collectionErrors,
+      generationModelId: source.model_id,
       deterministicAudit: source.deterministicAudit,
     },
     signal: options.signal,
   }, dependencies);
   options.signal?.throwIfAborted();
-  options.progress?.({ percent: result.repair ? 75 : 90, message: result.repair ? "편집 수리 재검토" : "편집 평가 저장", detail: { phase: "reviewing", verdict: result.final.verdict } });
+  progress({ percent: result.repair ? 75 : 90, message: result.repair ? "편집 수리 재검토" : "편집 평가 저장", detail: { phase: "reviewing", verdict: result.final.verdict } });
 
   let resultRevision = payload.expectedRevision;
   const reviewIds: number[] = [];
   conn.transaction(() => {
+    assertActive();
     const current = conn.prepare("SELECT revision FROM drafts WHERE id = ?").get(payload.draftId) as { revision: number } | undefined;
     if (current?.revision !== payload.expectedRevision) throw new DraftEditorialConflictError("draft revision changed during editorial review");
+    const latest = loadSource(conn, payload.draftId, payload.expectedRevision);
+    if (!latest || latest.contextHash !== source.contextHash || latest.contentHash !== source.contentHash) {
+      throw new DraftEditorialConflictError("draft content or evidence context changed during editorial review");
+    }
     const sequenceBase = nextReviewSequence(conn, payload.draftId, payload.expectedRevision);
     const firstId = insertReview(conn, {
       jobId: options.jobId ?? null,
@@ -89,6 +119,7 @@ export async function reviewDraft(
       result,
       evaluation: result.initial,
       contentHash: editorialContentHash(result.initialContent),
+      contextHash: source.contextHash,
     });
     reviewIds.push(firstId);
 
@@ -127,6 +158,7 @@ export async function reviewDraft(
         result,
         evaluation: result.final,
         contentHash: editorialContentHash(result.content),
+        contextHash: source.contextHash,
       });
       reviewIds.push(secondId);
       conn.prepare(
@@ -149,8 +181,9 @@ export async function reviewDraft(
     ).run(EDITORIAL_RUBRIC_VERSION, payload.draftId, resultRevision);
     bumpStat(conn, `verdict:${result.final.verdict}`);
     for (const finding of result.final.findings) bumpStat(conn, `finding:${finding.code}`);
-  })();
-  options.progress?.({ percent: 100, message: "독립 편집 평가 완료", detail: { phase: "complete", verdict: result.final.verdict, resultRevision } });
+    progress({ percent: 100, message: "독립 편집 평가 완료", detail: { phase: "complete", verdict: result.final.verdict, resultRevision } });
+    assertActive();
+  }).immediate();
   return {
     draftId: payload.draftId,
     sourceRevision: payload.expectedRevision,
@@ -177,7 +210,9 @@ export function createDraftEditorialJobHandler(dependencies: EditorialReviewDepe
   return async (context) => {
     const payload = parsePayload(context.payload);
     try {
-      return await reviewDraft(payload, dependencies, { signal: context.signal, jobId: context.job.id, progress: context.progress });
+      return await reviewDraft(payload, dependencies, {
+        signal: context.signal, jobId: context.job.id, leaseToken: context.job.lease_token, progress: context.progress,
+      });
     } catch (error) {
       if (error instanceof DraftEditorialConflictError) throw new NonRetryableJobError(error.message);
       throw error;
@@ -187,6 +222,12 @@ export function createDraftEditorialJobHandler(dependencies: EditorialReviewDepe
 
 export const draftEditorialJobHandler = createDraftEditorialJobHandler();
 
+// Call in the same read transaction as the draft snapshot consumed by the UI.
+export function draftEditorialContextHash(conn: Database.Database, draftId: number): string | null {
+  const draft = conn.prepare("SELECT revision FROM drafts WHERE id = ?").get(draftId) as { revision: number } | undefined;
+  return draft ? loadSource(conn, draftId, draft.revision)?.contextHash ?? null : null;
+}
+
 export function currentEditorialReview(conn: Database.Database, input: {
   draftId: number;
   title: string;
@@ -194,13 +235,17 @@ export function currentEditorialReview(conn: Database.Database, input: {
   bodyMd: string | null;
 }): EditorialReviewView | null {
   const hash = editorialContentHash(input);
+  const draft = conn.prepare("SELECT revision FROM drafts WHERE id = ?").get(input.draftId) as { revision: number } | undefined;
+  const source = draft ? loadSource(conn, input.draftId, draft.revision) : null;
+  if (!source || source.contentHash !== hash) return null;
   const row = conn.prepare(
     `SELECT id, draft_revision, review_sequence, rubric_version, model_id, independence_mode,
-            scores, findings, verdict, confidence, validation_error, reviewed_at
+            content_hash, scores, findings, verdict, confidence, validation_error, reviewed_at
      FROM draft_editorial_reviews
-     WHERE draft_id = ? AND content_hash = ?
+     WHERE draft_id = ? AND content_hash = ? AND rubric_version = ?
+       AND json_extract(scores, '$._reviewContext.contextHash') = ?
      ORDER BY id DESC LIMIT 1`
-  ).get(input.draftId, hash) as ReviewRow | undefined;
+  ).get(input.draftId, hash, EDITORIAL_RUBRIC_VERSION, source.contextHash) as ReviewRow | undefined;
   return row ? projectReview(row) : null;
 }
 
@@ -209,7 +254,7 @@ export function editorialDetail(conn: Database.Database, draftId: number, conten
 }) {
   const reviews = conn.prepare(
     `SELECT id, draft_revision, review_sequence, rubric_version, model_id, independence_mode,
-            scores, findings, verdict, confidence, validation_error, reviewed_at
+            content_hash, scores, findings, verdict, confidence, validation_error, reviewed_at
      FROM draft_editorial_reviews WHERE draft_id = ? ORDER BY id DESC LIMIT 10`
   ).all(draftId) as ReviewRow[];
   const receipt = conn.prepare(
@@ -230,29 +275,46 @@ export function editorialDetail(conn: Database.Database, draftId: number, conten
 interface ReviewRow {
   id: number; draft_revision: number; review_sequence: number; rubric_version: string;
   model_id: string; independence_mode: EditorialIndependenceMode; scores: string; findings: string;
+  content_hash: string;
   verdict: EditorialVerdict; confidence: number; validation_error: string | null; reviewed_at: string;
 }
 
 function projectReview(row: ReviewRow): EditorialReviewView {
+  const stored = parseJson(row.scores) as EditorialEvaluation["scores"] & {
+    _reviewContext?: { contextHash: string; modelIdentity: EditorialModelIdentity };
+  };
+  const modelIdentity = stored._reviewContext?.modelIdentity ?? {
+    status: "unverified", generationModelId: null, reviewModelId: row.model_id,
+  };
+  const evaluation = normalizeEditorialEvaluation({
+    scores: Object.fromEntries(EDITORIAL_SCORE_KEYS.map((key) => [key, stored[key]])) as EditorialEvaluation["scores"],
+    findings: parseJson(row.findings) as EditorialEvaluation["findings"],
+    verdict: row.verdict,
+    confidence: row.confidence,
+    validationError: row.validation_error ?? undefined,
+  });
   return {
     id: row.id,
     draftRevision: row.draft_revision,
     reviewSequence: row.review_sequence,
     rubricVersion: row.rubric_version,
     modelId: row.model_id,
-    independenceMode: row.independence_mode,
-    scores: parseJson(row.scores) as EditorialEvaluation["scores"],
-    findings: parseJson(row.findings) as EditorialEvaluation["findings"],
-    verdict: row.verdict,
-    confidence: row.confidence,
-    validationError: row.validation_error,
+    independenceMode: modelIdentity.status === "different_model" ? "independent_model" : "same_model_fresh_context",
+    modelIdentity,
+    contentHash: row.content_hash,
+    contextHash: stored._reviewContext?.contextHash ?? null,
+    scores: evaluation.scores,
+    findings: evaluation.findings,
+    verdict: evaluation.verdict,
+    confidence: evaluation.confidence,
+    validationError: evaluation.validationError ?? null,
     reviewedAt: row.reviewed_at,
   };
 }
 
 function insertReview(conn: Database.Database, input: {
   jobId: number | null; draftId: number; draftRevision: number; sequence: number;
-  result: EditorialReviewResult; evaluation: EditorialEvaluation; contentHash: string;
+  result: EditorialReviewResult; evaluation: EditorialEvaluation; contentHash: string; contextHash: string;
 }): number {
   const inserted = conn.prepare(
     `INSERT INTO draft_editorial_reviews
@@ -262,7 +324,10 @@ function insertReview(conn: Database.Database, input: {
   ).run(
     input.jobId, input.draftId, input.draftRevision, input.sequence, EDITORIAL_RUBRIC_VERSION,
     input.result.modelId, input.result.independenceMode, input.contentHash,
-    JSON.stringify(input.evaluation.scores), JSON.stringify(input.evaluation.findings),
+    // Keep provenance immutable with the review without changing the existing table schema.
+    JSON.stringify({ ...input.evaluation.scores, _reviewContext: {
+      contextHash: input.contextHash, modelIdentity: input.result.modelIdentity,
+    } }), JSON.stringify(input.evaluation.findings),
     input.evaluation.verdict, input.evaluation.confidence, input.evaluation.validationError ?? null
   );
   return Number(inserted.lastInsertRowid);
@@ -293,7 +358,15 @@ function loadSource(conn: Database.Database, draftId: number, revision: number) 
   const evidence = parseEvidenceBundle(row.evidence_bundle);
   try {
     const deterministicAudit = JSON.parse(row.claim_audit);
-    return evidence ? { ...row, evidence, deterministicAudit } : null;
+    const collectionErrors: unknown = JSON.parse(row.collection_errors);
+    if (!evidence || !Array.isArray(collectionErrors) || !collectionErrors.every((error) => typeof error === "string")) return null;
+    const contextHash = createHash("sha256").update(JSON.stringify([
+      row.policy_version, row.model_id, row.generated_at,
+      row.reader_problem, row.search_intent, row.keyword, row.topic_title,
+      evidence, collectionErrors,
+    ])).digest("hex");
+    const contentHash = editorialContentHash({ title: row.title, metaDescription: row.meta_description, bodyMd: row.body_md });
+    return { ...row, evidence, deterministicAudit, collectionErrors: collectionErrors as string[], contextHash, contentHash };
   } catch {
     return null;
   }

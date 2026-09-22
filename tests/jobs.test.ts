@@ -296,4 +296,21 @@ describe("generic worker", () => {
     assert.equal(failedJob?.id, queued.job.id);
     assert.equal(failedJob?.type, "unknown");
   });
+
+  it("requeues parent shutdown without recording an operator cancellation", async () => {
+    const queued = jobs.enqueueJob("handled", null, { maxAttempts: 2 });
+    const parent = new AbortController();
+    await worker.runWorkerOnce({
+      owner: "shutdown-test", signal: parent.signal,
+      handlers: { handled: async ({ signal }) => {
+        parent.abort("SIGTERM");
+        signal.throwIfAborted();
+      } },
+    });
+    const row = jobs.getJob(queued.job.id)!;
+    assert.equal(row.status, "pending");
+    assert.equal(row.cancel_requested_at_ms, null);
+    assert.equal(row.attempts, 1);
+    assert.equal(row.lease_token, null);
+  });
 });

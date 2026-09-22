@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { inheritDraftContentAudit, insertDraftContentAudit } from "./content-audit-store";
+import { insertDraftContentAudit } from "./content-audit-store";
 import {
   defaultContentRepairDependencies,
   runContentRepair,
@@ -10,9 +10,8 @@ import { CONTENT_POLICY_VERSION, parseEvidenceBundle } from "./content-policy";
 import { db } from "./db";
 import { enqueueJob, type JobRecord } from "./jobs";
 import { type JobHandler, type JobHandlerContext, NonRetryableJobError } from "./job-worker";
-import { persistThumbnailAtomically, thumbnailUrl } from "./thumbnail-storage";
-import { generateAllThumbnailsStreaming, type DraftContext } from "./thumbnails";
-import { PRIMARY_SLOT, type SlotState, type ThumbnailCandidate } from "./thumbnails-types";
+import { commitThumbnailResult, readThumbnailGenerationSnapshot, ThumbnailConflictError } from "./thumbnail-cache";
+import { generateAllThumbnailsStreaming } from "./thumbnails";
 import { buildFactSheet, factSheetEvidenceBundle } from "./fact-sheet";
 
 export const DRAFT_REPAIR_JOB_TYPE = "draft.repair";
@@ -25,7 +24,7 @@ export interface DraftRepairPayload {
 
 export interface DraftRepairDependencies {
   engine: ContentRepairDependencies;
-  regenerateImage?: (draftId: number, expectedRevision: number, signal: AbortSignal) => Promise<number | null>;
+  generateThumbnails?: typeof generateAllThumbnailsStreaming;
 }
 
 export interface DraftRepairOutcome {
@@ -46,18 +45,20 @@ const defaultDependencies: DraftRepairDependencies = {
     ...defaultContentRepairDependencies,
     fetchEvidence: async ({ content }) => {
       const sheet = await buildFactSheet({ title: content.title, keyword: null });
-      return { entries: factSheetEvidenceBundle(sheet).entries, errors: sheet.errors };
+      return { entries: factSheetEvidenceBundle(sheet).entries, errors: sheet.errors, coverage: sheet.coverage };
     },
   },
-  regenerateImage: regenerateDraftImage,
+  generateThumbnails: generateAllThumbnailsStreaming,
 };
 
 export async function repairDraft(
   payload: DraftRepairPayload,
   dependencies: DraftRepairDependencies = defaultDependencies,
-  options: { signal?: AbortSignal; jobId?: number; progress?: JobHandlerContext["progress"] } = {}
+  options: { signal?: AbortSignal; jobId?: number; progress?: JobHandlerContext["progress"]; assertActive?: () => void } = {}
 ): Promise<DraftRepairOutcome> {
   const conn = db();
+  options.assertActive?.();
+  options.signal?.throwIfAborted();
   const source = loadRepairSource(conn, payload.draftId, payload.expectedRevision);
   if (!source) throw new DraftRepairConflictError("draft revision changed or current-policy audit missing");
   options.progress?.({ percent: 10, message: "품질 finding 분석", detail: { draftId: payload.draftId } });
@@ -69,6 +70,7 @@ export async function repairDraft(
         bodyMd: source.body_md ?? "",
       },
       evidenceBundle: source.evidence,
+      collectionErrors: source.collectionErrors,
       signal: options.signal,
     },
     dependencies.engine
@@ -78,6 +80,8 @@ export async function repairDraft(
 
   let resultRevision = payload.expectedRevision;
   conn.transaction(() => {
+    options.assertActive?.();
+    options.signal?.throwIfAborted();
     const current = conn.prepare("SELECT revision FROM drafts WHERE id = ?").get(payload.draftId) as { revision: number } | undefined;
     if (current?.revision !== payload.expectedRevision) throw new DraftRepairConflictError("draft revision changed during repair");
     if (result.changed) {
@@ -114,15 +118,18 @@ export async function repairDraft(
       modelId: source.model_id,
       generatedAt: source.generated_at,
       evidenceBundle: result.evidenceBundle,
-      collectionErrors: source.collection_errors,
+      collectionErrors: result.collectionErrors,
       qualityState: result.qualityState,
     });
     persistAttempts(conn, payload.draftId, payload.expectedRevision, resultRevision, options.jobId ?? null, result);
   })();
 
   let imageRegenerated = false;
-  if (result.changed && payload.regenerateImage && dependencies.regenerateImage) {
-    const imageRevision = await dependencies.regenerateImage(payload.draftId, resultRevision, options.signal ?? new AbortController().signal);
+  if (result.changed && payload.regenerateImage) {
+    const imageRevision = await regenerateDraftImage(
+      payload.draftId, resultRevision, options.signal ?? new AbortController().signal,
+      dependencies.generateThumbnails ?? generateAllThumbnailsStreaming, options.assertActive
+    );
     if (imageRevision !== null) {
       resultRevision = imageRevision;
       imageRegenerated = true;
@@ -159,9 +166,13 @@ export function createDraftRepairJobHandler(dependencies: DraftRepairDependencie
         signal: context.signal,
         jobId: context.job.id,
         progress: context.progress,
+        assertActive: () => {
+          if (!context.heartbeat()) throw new NonRetryableJobError("image job cancelled or lease lost");
+          context.signal.throwIfAborted();
+        },
       });
     } catch (error) {
-      if (error instanceof DraftRepairConflictError) throw new NonRetryableJobError(error.message);
+      if (error instanceof DraftRepairConflictError || error instanceof ThumbnailConflictError) throw new NonRetryableJobError(error.message);
       throw error;
     }
   };
@@ -183,7 +194,16 @@ function loadRepairSource(conn: Database.Database, draftId: number, revision: nu
   } | undefined;
   if (!row) return null;
   const evidence = parseEvidenceBundle(row.evidence_bundle);
-  return evidence ? { ...row, evidence } : null;
+  let collectionErrors: string[];
+  try {
+    const parsed: unknown = JSON.parse(row.collection_errors);
+    if (!Array.isArray(parsed) || parsed.some((error) => typeof error !== "string")) throw new Error("invalid collection errors");
+    collectionErrors = parsed;
+  } catch {
+    // Historical malformed audit data must not silently become a clean collection.
+    collectionErrors = [`invalid persisted collection_errors: ${row.collection_errors}`];
+  }
+  return evidence ? { ...row, evidence, collectionErrors } : null;
 }
 
 function persistAttempts(
@@ -209,7 +229,13 @@ function persistAttempts(
         : null,
       attempt.attempt, JSON.stringify(attempt.findings), JSON.stringify(attempt.strategies),
       JSON.stringify(attempt.evidenceAdditions), attempt.beforeExcerpt, attempt.afterExcerpt,
-      attempt.compactDiff, attempt.result, JSON.stringify(attempt.remainingBlocks),
+      [
+        attempt.compactDiff,
+        attempt.collectionErrors.length ? `collectionErrors: ${JSON.stringify(attempt.collectionErrors)}` : null,
+        attempt.resolvedCollectionErrors?.length ? `resolvedCollectionErrors: ${JSON.stringify(attempt.resolvedCollectionErrors)}` : null,
+        attempt.coverage?.length ? `coverage: ${JSON.stringify(attempt.coverage)}` : null,
+      ].filter(Boolean).join(" | ") || null,
+      attempt.result, JSON.stringify(attempt.remainingBlocks),
       attempt.startedAt, attempt.finishedAt
     );
     bumpStat(conn, `result:${attempt.result}`);
@@ -226,55 +252,28 @@ function bumpStat(conn: Database.Database, metric: string) {
   ).run(metric);
 }
 
-async function regenerateDraftImage(draftId: number, expectedRevision: number, signal: AbortSignal): Promise<number | null> {
+async function regenerateDraftImage(
+  draftId: number,
+  expectedRevision: number,
+  signal: AbortSignal,
+  generateThumbnails: typeof generateAllThumbnailsStreaming,
+  assertActive?: () => void
+): Promise<number | null> {
   const conn = db();
-  const row = conn.prepare(
-    `SELECT d.title, d.body_md, t.keyword, t.category, a.evidence_bundle
-     FROM drafts d JOIN topics t ON t.id = d.topic_id
-     LEFT JOIN draft_content_audits a ON a.draft_id = d.id AND a.draft_revision = d.revision
-     WHERE d.id = ? AND d.revision = ?`
-  ).get(draftId, expectedRevision) as {
-    title: string; body_md: string; keyword: string | null; category: string; evidence_bundle: string | null;
-  } | undefined;
-  if (!row) return null;
-  const evidence = parseEvidenceBundle(row.evidence_bundle)?.entries.map((entry) => entry.fact) ?? [];
-  const context: DraftContext = { title: row.title, keyword: row.keyword, category: row.category, bodyFull: row.body_md, evidence };
-
-  // 대표 이미지 + 본문 삽화를 모두 새로 만든다. 첫 성공 슬롯에서 반환하면
-  // 삽화가 통째로 버려지고 payload도 1슬롯으로 덮어써진다.
-  const slots: SlotState[] = [];
-  for await (const generated of generateAllThumbnailsStreaming(context, signal)) {
-    if (generated.status !== "done" || !generated.candidate) {
-      slots.push({ key: generated.key, status: generated.status, error: generated.error });
-      continue;
-    }
-    await persistThumbnailAtomically(draftId, generated.key, generated.candidate.buffer, generated.candidate.contentHash);
-    const { buffer: _buffer, ...candidateData } = generated.candidate;
-    void _buffer;
-    const candidate: ThumbnailCandidate = {
-      ...candidateData,
-      url: thumbnailUrl(draftId, generated.key, generated.candidate.contentHash),
-      ext: "jpg",
-    };
-    slots.push({ key: generated.key, status: "done", candidate });
+  assertActive?.();
+  signal.throwIfAborted();
+  const snapshot = readThumbnailGenerationSnapshot(conn, draftId);
+  if (!snapshot || snapshot.revision !== expectedRevision) {
+    throw new DraftRepairConflictError("draft changed before image generation");
   }
-
-  // 대표 이미지가 없으면 발행 자체가 불가하므로 수리 실패로 본다.
-  if (!slots.some((slot) => slot.key === PRIMARY_SLOT && slot.status === "done")) return null;
-
-  return conn.transaction(() => {
-    const updated = conn.prepare(
-      `UPDATE drafts SET selected_thumbnail_key = ?, revision = revision + 1, updated_at = datetime('now')
-       WHERE id = ? AND revision = ? RETURNING revision`
-    ).get(PRIMARY_SLOT, draftId, expectedRevision) as { revision: number } | undefined;
-    if (!updated) return null;
-    inheritDraftContentAudit(conn, draftId, expectedRevision, updated.revision);
-    conn.prepare(
-      `INSERT INTO draft_thumbnails (draft_id, payload, generated_at) VALUES (?, ?, datetime('now'))
-       ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = datetime('now')`
-    ).run(draftId, JSON.stringify({ slots, generatedAt: new Date().toISOString() }));
-    return updated.revision;
-  })();
+  let revision: number | null = null;
+  for await (const generated of generateThumbnails(snapshot.context, signal)) {
+    const committed = await commitThumbnailResult(conn, draftId, snapshot, generated, signal, assertActive);
+    if (committed.revision !== null) revision = committed.revision;
+  }
+  assertActive?.();
+  signal.throwIfAborted();
+  return revision;
 }
 
 function parsePayload(value: unknown): DraftRepairPayload {

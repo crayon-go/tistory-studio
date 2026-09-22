@@ -10,7 +10,7 @@ import {
   type JobProgress,
   type JobRecord,
 } from "./jobs";
-import { postIdFromUrl } from "./post-edit-rewrite";
+import { postIdFromUrl, rewritePostIdFromUrl } from "./post-edit-rewrite";
 import { computeMeasureDueAt } from "./rewrite-effect";
 
 export const REWRITE_SUGGEST_JOB_TYPE = "rewrite.suggest";
@@ -75,6 +75,14 @@ export class RewriteJobError extends Error {
   }
 }
 
+function requireRewriteTarget(page: string, expectedPostId?: number): number {
+  const postId = rewritePostIdFromUrl(page);
+  if (postId === null || (expectedPostId !== undefined && expectedPostId !== postId)) {
+    throw new RewriteJobError("Rewrite target must be an article on the configured TISTORY_BLOG_URL with a matching post ID.", 400);
+  }
+  return postId;
+}
+
 export function hasUnresolvedRewriteForPost(
   conn: Database.Database,
   page: string,
@@ -94,8 +102,10 @@ export function enqueueRewriteSuggest(
 ): { job: JobRecord; inserted: boolean } {
   const conn = db();
   return conn.transaction(() => {
-    const task = conn.prepare("SELECT id FROM content_refresh_tasks WHERE id = ?").get(taskId);
+    const task = conn.prepare("SELECT id, page FROM content_refresh_tasks WHERE id = ?").get(taskId) as
+      { id: number; page: string } | undefined;
     if (!task) throw new RewriteJobError("작업을 찾을 수 없습니다.", 404);
+    requireRewriteTarget(task.page);
     const queued = enqueueJob(REWRITE_SUGGEST_JOB_TYPE, { taskId, facts }, {
       idempotencyKey: `rewrite:suggest:${taskId}`,
       maxAttempts: 3,
@@ -126,11 +136,10 @@ export function enqueueRewriteApply(taskId: number): {
       suggestion_revision: number; latest_apply_attempt_id: number | null;
     } | undefined;
     if (!task) throw new RewriteJobError("작업을 찾을 수 없습니다.", 404);
+    const postId = requireRewriteTarget(task.page);
     if (!task.suggested_title?.trim()) {
       throw new RewriteJobError("먼저 개선안을 생성하세요.", 400);
     }
-    const postId = postIdFromUrl(task.page);
-    if (!postId) throw new RewriteJobError(`페이지 URL에서 글 번호를 추출하지 못했습니다: ${task.page}`, 400);
     if (hasUnresolvedRewriteForPost(conn, task.page, postId)) {
       throw new RewriteJobError("이전 수정 결과를 먼저 수동 확인하세요.", 409);
     }
@@ -138,10 +147,10 @@ export function enqueueRewriteApply(taskId: number): {
     const existing = conn.prepare(
       `SELECT * FROM rewrite_apply_attempts
        WHERE task_id = ? AND suggestion_revision = ?
-         AND state IN ('prepared','submitting','uncertain','applied')
        ORDER BY id DESC LIMIT 1`
     ).get(taskId, task.suggestion_revision) as RewriteApplyAttempt | undefined;
     if (existing) {
+      requireRewriteTarget(existing.page, existing.post_id);
       const job = existing.job_id ? getJob(existing.job_id) : null;
       if (job && ["pending", "running"].includes(job.status)) {
         return { job, attempt: existing, inserted: false };
@@ -152,24 +161,15 @@ export function enqueueRewriteApply(taskId: number): {
       if (existing.state === "applied") {
         throw new RewriteJobError("이 개선안은 이미 적용되었습니다.", 409);
       }
-      // state가 prepared/cancelled인데 job이 죽은(failed/cancelled/없음) 경우:
-      // (task_id, suggestion_revision) UNIQUE 제약 때문에 새 attempt를 만들 수 없으므로
-      // 기존 attempt를 재사용해 새 job을 붙인다. (안 하면 재시도 시 UNIQUE 위반 500)
-      const requeued = enqueueJob(REWRITE_APPLY_JOB_TYPE, { attemptId: existing.id }, {
-        idempotencyKey: `rewrite:apply:${taskId}:${task.suggestion_revision}`,
-        maxAttempts: 3,
-        resourceKey: TISTORY_WRITE_RESOURCE,
-      });
+      if (job) {
+        const retried = retryRewriteJob(job.id);
+        return { job: retried, attempt: getRewriteJobView(retried.id)!.applyAttempt!, inserted: true };
+      }
+      // Retire orphaned prepared work to release the partial active-revision index.
       conn.prepare(
-        `UPDATE rewrite_apply_attempts SET job_id = ?, state = 'prepared', last_error = NULL,
-           diagnostics_dir = NULL, submission_token = NULL, updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(requeued.job.id, existing.id);
-      conn.prepare(
-        `UPDATE content_refresh_tasks SET latest_apply_attempt_id = ?, status = 'in_progress',
-           apply_result = NULL, updated_at = datetime('now') WHERE id = ?`
-      ).run(existing.id, taskId);
-      return { job: requeued.job, attempt: getRewriteApplyAttempt(existing.id, conn)!, inserted: requeued.inserted };
+        `UPDATE rewrite_apply_attempts SET state = 'cancelled', updated_at = datetime('now')
+         WHERE id = ? AND state = 'prepared'`
+      ).run(existing.id);
     }
 
     const insertedAttempt = conn.prepare(
@@ -187,6 +187,7 @@ export function enqueueRewriteApply(taskId: number): {
       maxAttempts: 3,
       resourceKey: TISTORY_WRITE_RESOURCE,
     });
+    if (!queued.inserted) throw new RewriteJobError("Active rewrite job has no matching attempt.", 409);
     conn.prepare("UPDATE rewrite_apply_attempts SET job_id = ? WHERE id = ?")
       .run(queued.job.id, attemptId);
     conn.prepare(
@@ -251,14 +252,36 @@ export function cancelRewriteJob(id: number): CancellationResult {
 }
 
 export function retryRewriteJob(id: number): JobRecord {
-  return db().transaction(() => {
+  const conn = db();
+  return conn.transaction(() => {
     const view = getRewriteJobView(id);
     if (!view) throw new RewriteJobError("작업을 찾을 수 없습니다.", 404);
+    if (view.type === REWRITE_APPLY_JOB_TYPE) {
+      if (!view.applyAttempt) throw new RewriteJobError("수정 시도를 찾을 수 없습니다.", 404);
+      requireRewriteTarget(view.applyAttempt.page, view.applyAttempt.post_id);
+      // Detached attempts are audit history, not permission to revive a deleted task.
+      if (!conn.prepare("SELECT 1 FROM content_refresh_tasks WHERE id = ?").get(view.applyAttempt.task_id)) {
+        throw new RewriteJobError("Source refresh task no longer exists.", 404);
+      }
+    }
+    if (view.type === REWRITE_SUGGEST_JOB_TYPE) {
+      const payload = parseJson<{ taskId?: unknown }>(getJob(id)?.payload ?? null);
+      const task = db().prepare("SELECT page FROM content_refresh_tasks WHERE id = ?")
+        .get(Number(payload?.taskId)) as { page: string } | undefined;
+      if (!task) throw new RewriteJobError("작업을 찾을 수 없습니다.", 404);
+      requireRewriteTarget(task.page);
+    }
     if (view.applyAttempt && !["prepared", "cancelled", "confirmed_absent"].includes(view.applyAttempt.state)) {
       throw new RewriteJobError("외부 수정 결과를 확인하기 전에는 재시도할 수 없습니다.", 409);
     }
     if (view.applyAttempt && hasUnresolvedRewriteForPost(db(), view.applyAttempt.page, view.applyAttempt.post_id)) {
       throw new RewriteJobError("이전 수정 결과를 먼저 수동 확인하세요.", 409);
+    }
+    if (view.applyAttempt && conn.prepare(
+      `SELECT 1 FROM rewrite_apply_attempts
+       WHERE task_id = ? AND suggestion_revision = ? AND state = 'applied' LIMIT 1`
+    ).get(view.applyAttempt.task_id, view.applyAttempt.suggestion_revision)) {
+      throw new RewriteJobError("This suggestion revision has already been applied.", 409);
     }
     const retried = retryJob(id);
     if (view.type === REWRITE_SUGGEST_JOB_TYPE) {
@@ -272,12 +295,42 @@ export function retryRewriteJob(id: number): JobRecord {
       }
     }
     if (view.applyAttempt) {
-      db().prepare(
-        `UPDATE rewrite_apply_attempts SET job_id = ?, state = 'prepared', last_error = NULL,
-           submission_token = NULL, submission_started_at = NULL, resolution_outcome = NULL,
-           resolution_note = NULL, resolved_at = NULL, resolved_by = NULL,
-           updated_at = datetime('now') WHERE id = ?`
+      const boundAttempt = getRewriteJobView(retried.id)?.applyAttempt;
+      if (boundAttempt) {
+        requireRewriteTarget(boundAttempt.page, boundAttempt.post_id);
+        if (parseJson<{ attemptId?: unknown }>(retried.payload)?.attemptId !== boundAttempt.id) {
+          throw new RewriteJobError("Retry job payload does not match its attempt.", 409);
+        }
+        return retried;
+      }
+      if (parseJson<{ attemptId?: unknown }>(retried.payload)?.attemptId !== view.applyAttempt.id) {
+        throw new RewriteJobError("Retry job payload does not match its source attempt.", 409);
+      }
+      // A feature retry gets a new identity; the original submission and resolution stay intact.
+      // Only prepared work needs retiring to release the partial active-revision index.
+      conn.prepare(
+        `UPDATE rewrite_apply_attempts SET state = 'cancelled', updated_at = datetime('now')
+         WHERE id = ? AND state = 'prepared'`
+      ).run(view.applyAttempt.id);
+      const inserted = conn.prepare(
+        `INSERT INTO rewrite_apply_attempts
+           (job_id, task_id, page, post_id, suggestion_revision, suggested_title, suggested_meta,
+            suggested_intro, baseline_clicks, baseline_impressions, baseline_ctr, baseline_position)
+         SELECT ?, task_id, page, post_id, suggestion_revision, suggested_title, suggested_meta,
+                suggested_intro, baseline_clicks, baseline_impressions, baseline_ctr, baseline_position
+         FROM rewrite_apply_attempts WHERE id = ?`
       ).run(retried.id, view.applyAttempt.id);
+      const attemptId = Number(inserted.lastInsertRowid);
+      const rebound = conn.prepare(
+        `UPDATE jobs SET payload = ?, updated_at = datetime('now')
+         WHERE id = ? AND status = 'pending' AND attempts = 0 AND retry_of_id = ? AND payload = ?`
+      ).run(JSON.stringify({ attemptId }), retried.id, id, retried.payload);
+      if (rebound.changes !== 1) throw new RewriteJobError("Retry job cannot be rebound to a new attempt.", 409);
+      conn.prepare(
+        `UPDATE content_refresh_tasks SET latest_apply_attempt_id = ?, status = 'in_progress',
+           apply_result = NULL, updated_at = datetime('now') WHERE id = ?`
+      ).run(attemptId, view.applyAttempt.task_id);
+      return getJob(retried.id)!;
     }
     return retried;
   }).immediate();
@@ -310,6 +363,7 @@ export function createApplySubmissionFence(
     if (!attempt || attempt.job_id !== jobId || attempt.state !== "prepared") {
       throw new RewriteJobError("수정 제출 fence 기록에 실패했습니다.", 409);
     }
+    requireRewriteTarget(attempt.page, attempt.post_id);
     if (hasUnresolvedRewriteForPost(conn, attempt.page, attempt.post_id)) {
       throw new RewriteJobError("이전 수정 결과를 먼저 수동 확인하세요.", 409);
     }

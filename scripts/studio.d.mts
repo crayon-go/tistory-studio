@@ -41,6 +41,10 @@ export function signalProcessGroup(
 
 export function resolveStudioPort(value?: string | number | null): number;
 
+export function resolveShutdownTimeout(value?: string | number | null): number;
+
+export function processGroupAlive(pid: number | undefined): boolean;
+
 export function describePortHolder(
   port: number,
   execImpl?: typeof import("node:child_process").execFileSync

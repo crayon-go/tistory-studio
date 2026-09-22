@@ -262,6 +262,116 @@ describe("database backups", () => {
     assert.equal(after.getHours(), 3);
   });
 
+  it("replaces a corrupt current-day automatic backup without changing invalid evidence", async () => {
+    const now = new Date(2026, 6, 11, 4);
+    fs.mkdirSync(configuredBackupDir, { recursive: true });
+    const corruptPath = path.join(configuredBackupDir, backupName("auto", now));
+    const evidence = Buffer.from("not sqlite");
+    fs.writeFileSync(corruptPath, evidence);
+    // A crashed writer may also leave an empty reserved filename.
+    const emptyPath = path.join(configuredBackupDir, backupName("auto", new Date(now.getTime() + 1)));
+    fs.writeFileSync(emptyPath, "");
+
+    assert.equal(await backups.automaticBackupDue(now), true);
+    const replacement = await backups.runDueAutomaticBackup(now);
+
+    assert.ok(replacement);
+    assert.notEqual(replacement.path, corruptPath);
+    assert.notEqual(replacement.path, emptyPath);
+    assert.equal((await backups.verifyDbBackup(replacement.name)).integrity, "ok");
+    assert.deepEqual(fs.readFileSync(corruptPath), evidence);
+    assert.equal(fs.statSync(emptyPath).size, 0);
+    assert.equal(await backups.automaticBackupDue(now), false);
+    assert.equal(await backups.runDueAutomaticBackup(now), null);
+
+    await backups.runDueAutomaticBackup(new Date(2026, 6, 12, 4));
+    assert.deepEqual(fs.readFileSync(corruptPath), evidence, "later retention must preserve invalid evidence");
+    assert.equal(fs.statSync(emptyPath).size, 0);
+  });
+
+  it("recovers on scheduler restart after verification fails on a completed backup file", async (t) => {
+    const now = new Date(2026, 6, 11, 4);
+    const conn = dbMod.db();
+    const originalBackup = conn.backup.bind(conn);
+    const evidence = Buffer.from("injected corruption before verification");
+    const failingBackup = t.mock.method(conn, "backup", async (...args: Parameters<typeof conn.backup>) => {
+      const result = await originalBackup(...args);
+      fs.writeFileSync(args[0], evidence);
+      return result;
+    });
+    const errors: unknown[] = [];
+    const stopFailed = backups.startBackupScheduler(new AbortController().signal, {
+      now: () => now,
+      onError: (error) => { errors.push(error); },
+    });
+    try {
+      await waitFor(() => errors.length === 1);
+    } finally {
+      await stopFailed();
+      failingBackup.mock.restore();
+    }
+    assert.ok(runtime.readBackupSchedulerState()?.lastError);
+    assert.equal(runtime.readBackupSchedulerState()?.lastSuccessAt, null);
+    const [failed] = backups.listDbBackups();
+    assert.deepEqual(fs.readFileSync(failed.path), evidence);
+
+    const stopRecovered = backups.startBackupScheduler(new AbortController().signal, { now: () => now });
+    try {
+      await waitFor(() => Boolean(runtime.readBackupSchedulerState()?.lastSuccessAt));
+    } finally {
+      await stopRecovered();
+    }
+    const state = runtime.readBackupSchedulerState();
+    assert.equal(state?.lastError, null);
+    assert.ok(state?.lastBackupName);
+    assert.notEqual(state.lastBackupName, failed.name);
+    assert.equal((await backups.verifyDbBackup(state.lastBackupName)).integrity, "ok");
+    assert.deepEqual(fs.readFileSync(failed.path), evidence);
+    assert.equal(backups.listDbBackups().length, 2);
+  });
+
+  for (const abort of [false, true]) {
+    it(`awaits an in-flight gated backup when ${abort ? "aborted" : "stopped"}`, async (t) => {
+      const conn = dbMod.db();
+      const originalBackup = conn.backup.bind(conn);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let entered = false;
+      t.mock.method(conn, "backup", async (...args: Parameters<typeof conn.backup>) => {
+        entered = true;
+        await gate;
+        assert.equal(conn.open, true, "the live DB must remain open while backing up");
+        return originalBackup(...args);
+      });
+      const controller = new AbortController();
+      const errors: unknown[] = [];
+      const stop = backups.startBackupScheduler(controller.signal, {
+        now: () => new Date(2026, 6, 11, 4),
+        onError: (error) => { errors.push(error); },
+      });
+      let stopped = false;
+      try {
+        await waitFor(() => entered);
+        if (abort) controller.abort();
+        const stopping = stop().then(() => { stopped = true; });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(stopped, false);
+        assert.equal(runtime.readBackupSchedulerState()?.lastSuccessAt, null);
+        release();
+        await stopping;
+        assert.equal(stopped, true);
+        assert.deepEqual(errors, []);
+        const state = runtime.readBackupSchedulerState();
+        assert.ok(state?.lastVerifiedAt);
+        assert.ok(state?.lastBackupName);
+        assert.equal((await backups.verifyDbBackup(state.lastBackupName)).integrity, "ok");
+      } finally {
+        release();
+        await stop();
+      }
+    });
+  }
+
   it("runs the scheduler startup check and stops cleanly", async () => {
     const controller = new AbortController();
     const stop = backups.startBackupScheduler(controller.signal, {

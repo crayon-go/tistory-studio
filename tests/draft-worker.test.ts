@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
-import type { ThumbnailCandidate, ThumbnailValidation, ThumbnailVisualBrief } from "../src/lib/thumbnails-types";
+import type { GeneratedThumbnailCandidate } from "../src/lib/thumbnails";
+import { validThumbnailCandidate } from "./thumbnail-test-utils";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-draft-worker-"));
 process.env.TISTORY_DATA_DIR = tmpDir;
@@ -16,40 +17,7 @@ let draftRoute: typeof import("../src/app/api/draft/[topicId]/route");
 let jobRoute: typeof import("../src/app/api/draft/jobs/[jobId]/route");
 let draftWorker: typeof import("../src/lib/draft-worker");
 
-const testBrief: ThumbnailVisualBrief = {
-  subject: "테스트",
-  readerPromise: "테스트 이해",
-  composition: "중앙 구도",
-  visualEvidence: [],
-  prohibited: [],
-  altText: "테스트 대표 이미지",
-};
-const testValidation: ThumbnailValidation = {
-  passed: true,
-  validatedAt: "2026-07-12T00:00:00.000Z",
-  validatorVersion: "test",
-  sha256: "a".repeat(64),
-  format: "jpeg",
-  width: 1536,
-  height: 1024,
-  orientation: 1,
-  bytes: 100000,
-  entropy: 7,
-  variance: 1000,
-  ocr: { available: false, passed: true },
-};
-const testCandidate: ThumbnailCandidate = {
-  id: "main-test",
-  source: "azure-openai-2",
-  modelTag: "test",
-  url: "/test.jpg?v=aaaaaaaa",
-  ext: "jpg",
-  contentHash: testValidation.sha256,
-  promptVersion: "test",
-  brief: testBrief,
-  altText: testBrief.altText,
-  validation: testValidation,
-};
+let testCandidate: GeneratedThumbnailCandidate;
 let draftJobs: typeof import("../src/lib/draft-jobs");
 let repairMod: typeof import("../src/lib/draft-repair");
 let editorialMod: typeof import("../src/lib/draft-editorial");
@@ -65,6 +33,7 @@ before(async () => {
   draftJobs = await import("../src/lib/draft-jobs");
   repairMod = await import("../src/lib/draft-repair");
   editorialMod = await import("../src/lib/draft-editorial");
+  testCandidate = await validThumbnailCandidate();
 });
 
 beforeEach(() => {
@@ -124,9 +93,6 @@ function dependencies(): import("../src/lib/draft-worker").DraftWorkerDependenci
     },
     async *generateThumbnails() {
       yield { key: "main", status: "failed", error: "test skip" };
-    },
-    async persistCandidate() {
-      throw new Error("not called");
     },
   };
 }
@@ -460,21 +426,9 @@ describe("draft worker handler", () => {
       yield {
         key: "main",
         status: "done" as const,
-        candidate: {
-          id: testCandidate.id,
-          source: testCandidate.source,
-          modelTag: testCandidate.modelTag,
-          buffer: Buffer.from("image"),
-          ext: "jpg" as const,
-          contentHash: testCandidate.contentHash,
-          promptVersion: testCandidate.promptVersion,
-          brief: testCandidate.brief,
-          altText: testCandidate.altText,
-          validation: testCandidate.validation,
-        },
+        candidate: testCandidate,
       };
     };
-    deps.persistCandidate = async () => testCandidate;
 
     const result = await draftWorker.createDraftJobHandler(deps)({
       job: claim,
@@ -498,7 +452,7 @@ describe("draft worker handler", () => {
   it("repairs a new draft before image generation so the image uses repaired content", async () => {
     const topicId = insertTopic("drafting");
     const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
-    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: 10, leaseMs: 10_000 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: Date.now(), leaseMs: 60_000 });
     assert.ok(claim);
     const deps = dependencies();
     const generate = deps.generateDraft;
@@ -514,16 +468,16 @@ describe("draft worker handler", () => {
       };
     };
     const order: string[] = [];
-    deps.repairDraft = async ({ draftId, expectedRevision, signal }) => {
+    deps.repairDraft = async ({ draftId, expectedRevision, signal, assertActive }) => {
       order.push("deterministic");
       return repairMod.repairDraft(
         { draftId, expectedRevision, regenerateImage: false },
         { engine: { rewrite: async ({ content }) => ({ ...content, bodyMd: "응답 속도는 실행 환경에 따라 달라집니다." }) } },
-        { signal }
+        { signal, assertActive }
       );
     };
     let reviewCalls = 0;
-    deps.editorialReview = async ({ draftId, expectedRevision, signal, jobId, progress }) => {
+    deps.editorialReview = async ({ draftId, expectedRevision, signal, jobId, leaseToken, progress }) => {
       order.push("editorial");
       return editorialMod.reviewDraft({ draftId, expectedRevision }, {
         evaluate: async () => `<evaluation>${JSON.stringify({
@@ -533,7 +487,7 @@ describe("draft worker handler", () => {
           confidence: 0.9,
         })}</evaluation>`,
         repair: async () => `<patches>${JSON.stringify([{ operation: "append_section", heading: "결과 확인", markdown: "변경 뒤 같은 작업을 다시 실행해 정상 결과가 나오는지 확인합니다." }])}</patches>`,
-      }, { signal, jobId, progress });
+      }, { signal, jobId, leaseToken, progress });
     };
     let imageTitle = "";
     let imageBody = "";

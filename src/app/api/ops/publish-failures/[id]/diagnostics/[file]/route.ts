@@ -10,7 +10,8 @@ export const dynamic = "force-dynamic";
 const FILES = {
   metadata: { name: "metadata.json", type: "application/json; charset=utf-8" },
   screenshot: { name: "screenshot.png", type: "image/png" },
-  html: { name: "page.html", type: "text/html; charset=utf-8" },
+  // Captured remote markup must remain readable without executing on our origin.
+  html: { name: "page.html", type: "text/plain; charset=utf-8" },
 } as const;
 
 export async function GET(
@@ -43,6 +44,7 @@ export async function GET(
   return new Response(body, {
     headers: {
       "Content-Type": spec.type,
+      "X-Content-Type-Options": "nosniff",
       "Cache-Control": "no-store",
     },
   });

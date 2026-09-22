@@ -2,6 +2,7 @@ import { AnthropicBedrock } from "@anthropic-ai/bedrock-sdk";
 import { authorName, blogBrand } from "./brand";
 import { CATEGORY_OPTIONS } from "./categories";
 import { CONTENT_POLICY, CONTENT_POLICY_VERSION } from "./content-policy";
+import { collectModelText } from "./llm-output";
 
 export { CATEGORY_OPTIONS };
 
@@ -15,8 +16,19 @@ export function anthropic(): AnthropicBedrock {
   _client = new AnthropicBedrock({
     apiKey: process.env.AWS_BEARER_TOKEN_BEDROCK ?? process.env.BEDROCK_API_KEY,
     awsRegion: process.env.BEDROCK_REGION ?? process.env.AWS_REGION,
+    maxRetries: 0,
   });
   return _client;
+}
+
+export function completedModelText(message: {
+  stop_reason: string | null;
+  content: readonly { type: string; text?: string }[];
+}): string {
+  if (message.stop_reason !== "end_turn" && message.stop_reason !== "stop_sequence") {
+    throw new Error(`Incomplete model response: ${message.stop_reason ?? "missing stop reason"}`);
+  }
+  return collectModelText(message);
 }
 
 // Bedrock에서 사용할 모델 ID.

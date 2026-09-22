@@ -45,9 +45,11 @@ export function insertDraftContentAudit(
     bodyMd: input.bodyMd,
     finalLead,
     evidenceBundle,
+    collectionErrors,
     strict: true,
   });
-  const audit = input.qualityState
+  const passedOverride = input.qualityState === "PASSED" || input.qualityState === "PASSED_WITH_WARNINGS";
+  const audit = input.qualityState && !(passedOverride && computedAudit.findings.some((finding) => finding.level === "block"))
     ? { ...computedAudit, qualityState: input.qualityState }
     : computedAudit;
   conn.prepare(

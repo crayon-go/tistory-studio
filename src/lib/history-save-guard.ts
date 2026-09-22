@@ -1,6 +1,7 @@
 interface SaveGuard {
   hasPendingChanges: () => boolean;
-  save: () => Promise<boolean>;
+  save: (destination: string) => Promise<boolean>;
+  onNavigate?: (destination: string) => void;
 }
 
 let activeGuard: SaveGuard | null = null;
@@ -25,7 +26,7 @@ export function installHistorySaveGuard() {
   let lastUrl = window.location.href;
   let lastState = history.state;
   let blocked: {
-    origin: number; target: number; guard: SaveGuard;
+    origin: number; target: number; targetUrl: string; guard: SaveGuard;
     saving: boolean; result: boolean | null; replaying: boolean;
   } | null = null;
 
@@ -64,7 +65,7 @@ export function installHistorySaveGuard() {
       history.go(pending.target - pending.origin);
     } else if (!pending.saving) {
       pending.saving = true;
-      void pending.guard.save().catch(() => false).then((saved) => {
+      void pending.guard.save(pending.targetUrl).catch(() => false).then((saved) => {
         if (disposed || blocked !== pending) return;
         pending.result = saved;
         resume();
@@ -104,13 +105,14 @@ export function installHistorySaveGuard() {
       // popstate is not cancelable. Restore the entry without letting Next
       // unmount the editor, then replay the traversal only after saving succeeds.
       event.stopImmediatePropagation();
-      blocked = { origin: index, target, guard: activeGuard, saving: false, result: null, replaying: false };
+      blocked = { origin: index, target, targetUrl: window.location.href, guard: activeGuard, saving: false, result: null, replaying: false };
       history.go(index - target);
       return;
     }
     index = target;
     lastUrl = window.location.href;
     lastState = history.state;
+    activeGuard?.onNavigate?.(lastUrl);
   };
   window.addEventListener("popstate", onPopState, true);
   return () => {

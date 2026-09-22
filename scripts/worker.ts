@@ -20,7 +20,7 @@ import {
   rewriteMeasureJobHandler,
   rewriteSuggestJobHandler,
 } from "../src/lib/rewrite-worker";
-import { startWorkerHeartbeat } from "../src/lib/runtime-status";
+import { startWorkerRuntime } from "../src/lib/runtime-worker-lock";
 
 const handlers: JobHandlerRegistry = {
   draft: draftJobHandler,
@@ -43,21 +43,30 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 
 async function main() {
-  log.info("worker.started");
-  const stopHeartbeat = startWorkerHeartbeat(owner);
-  log.info("scheduler.started", { scheduler: "maintenance" });
-  const stopScheduler = startMaintenanceScheduler(controller.signal, {
-    onError(error) {
-      log.error("scheduler.failed", error, { scheduler: "maintenance" });
-    },
-  });
-  log.info("scheduler.started", { scheduler: "backup" });
-  const stopBackupScheduler = startBackupScheduler(controller.signal, {
-    onError(error) {
-      log.error("scheduler.failed", error, { scheduler: "backup" });
-    },
-  });
+  const stopRuntime = startWorkerRuntime(owner);
+  const cleanup: (() => void | Promise<void>)[] = [stopRuntime, closeDb];
   try {
+    log.info("worker.started");
+    const stopScheduler = startMaintenanceScheduler(controller.signal, {
+      onError(error) {
+        log.error("scheduler.failed", error, { scheduler: "maintenance" });
+      },
+    });
+    cleanup.push(() => {
+      stopScheduler();
+      log.info("scheduler.stopped", { scheduler: "maintenance" });
+    });
+    log.info("scheduler.started", { scheduler: "maintenance" });
+    const stopBackupScheduler = startBackupScheduler(controller.signal, {
+      onError(error) {
+        log.error("scheduler.failed", error, { scheduler: "backup" });
+      },
+    });
+    cleanup.push(async () => {
+      await stopBackupScheduler();
+      log.info("scheduler.stopped", { scheduler: "backup" });
+    });
+    log.info("scheduler.started", { scheduler: "backup" });
     await runWorker({
       owner,
       handlers,
@@ -73,15 +82,19 @@ async function main() {
       },
     });
   } finally {
-    stopBackupScheduler();
-    log.info("scheduler.stopped", { scheduler: "backup" });
-    stopScheduler();
-    log.info("scheduler.stopped", { scheduler: "maintenance" });
-    stopHeartbeat();
-    closeDb();
-    log.info("worker.stopped", {
-      reason: controller.signal.aborted ? String(controller.signal.reason) : "completed",
-    });
+    const reason = controller.signal.aborted ? String(controller.signal.reason) : "completed";
+    controller.abort("worker stopped");
+    // Attempt every cleanup, keeping admission until schedulers and DB are closed.
+    const errors: unknown[] = [];
+    for (const stop of cleanup.reverse()) {
+      try {
+        await stop();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    log.info("worker.stopped", { reason });
+    if (errors.length) throw new AggregateError(errors, "Worker cleanup failed");
   }
 }
 

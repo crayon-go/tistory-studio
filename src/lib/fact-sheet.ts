@@ -29,7 +29,15 @@ export interface FactSheetEntry {
 export interface FactSheet {
   entries: FactSheetEntry[];
   errors: string[];
+  coverage?: FactSheetCoverageReceipt[];
   collectedAt?: string;
+}
+
+export interface FactSheetCoverageReceipt {
+  // Exact requested URL and RegExp.toString() selector; the matching passage is retained.
+  sourceUrl: string;
+  selector: string;
+  retrievedAt: string;
 }
 
 const FETCH_TIMEOUT = 6000;
@@ -38,7 +46,7 @@ const FETCH_TIMEOUT = 6000;
 // npm 레지스트리·GitHub API는 구조화돼 있어 가장 신뢰도 높음.
 interface FactSource {
   match: RegExp;
-  fetchFacts: (fetchImpl: typeof fetch, errors: string[]) => Promise<FactSheetEntry[]>;
+  fetchFacts: (fetchImpl: typeof fetch, errors: string[], coverage: FactSheetCoverageReceipt[]) => Promise<FactSheetEntry[]>;
 }
 
 const FACT_SOURCES: FactSource[] = [
@@ -103,7 +111,7 @@ const FACT_SOURCES: FactSource[] = [
   },
   {
     match: /vs\s*code|vscode|intellisense|extension\s*bisect|확장.*이등분/i,
-    fetchFacts: (fetchImpl, errors) => officialDocs([
+    fetchFacts: (fetchImpl, errors, coverage) => officialDocs([
       ["https://code.visualstudio.com/docs/editing/intellisense", "VS Code IntelliSense 공식 문서", [
         /VS Code IntelliSense offers different types of completions/,
         /VS Code IntelliSense features are powered by a language service/,
@@ -127,11 +135,11 @@ const FACT_SOURCES: FactSource[] = [
         /VS Code stores setting values in a settings\.json file/,
         /You can also review and edit the settings\.json file directly/,
       ], 500],
-    ], fetchImpl, errors),
+    ], fetchImpl, errors, coverage),
   },
   {
     match: /\bgit\b.*\b(merge|rebase)\b|\b(merge|rebase)\b.*\bgit\b/i,
-    fetchFacts: (fetchImpl, errors) => officialDocs([
+    fetchFacts: (fetchImpl, errors, coverage) => officialDocs([
       ["https://git-scm.com/book/en/v2/Git-Branching-Rebasing", "Pro Git: Rebasing", [
         /Do not rebase commits that exist outside your repository/,
         /When you rebase stuff/, /If you only ever rebase commits/,
@@ -151,11 +159,11 @@ const FACT_SOURCES: FactSource[] = [
         /^Resolve the conflict\./, /^Stop the git rebase and return/,
         /^Abort the rebase operation and reset HEAD to the original branch/,
       ], 1900],
-    ], fetchImpl, errors),
+    ], fetchImpl, errors, coverage),
   },
   {
     match: /notebook\s*lm|노트북\s*lm/i,
-    fetchFacts: (fetchImpl, errors) => officialDocs([
+    fetchFacts: (fetchImpl, errors, coverage) => officialDocs([
       ["https://support.google.com/gemininotebook/answer/16206563?hl=en", "NotebookLM / Gemini Notebook: Create a notebook", [
         /On your device, open/, /To create a new notebook, select/, /To add a source, in the pop-up window/,
         /Select the sources you want to upload/, /The .Chat. panel displays a generated summary/,
@@ -184,7 +192,7 @@ const FACT_SOURCES: FactSource[] = [
         /mobile app does not support this feature at this time/,
         /Save a chat response to notes:/,
       ], 500],
-    ], fetchImpl, errors),
+    ], fetchImpl, errors, coverage),
   },
   {
     match: /gemini/i,
@@ -202,16 +210,17 @@ export async function buildFactSheet(topic: {
   const text = `${topic.title} ${topic.keyword ?? ""}`;
   const entries: FactSheetEntry[] = [];
   const errors: string[] = [];
+  const coverage: FactSheetCoverageReceipt[] = [];
 
   const matched = FACT_SOURCES.filter((s) => s.match.test(text)).slice(0, 3);
   for (const source of matched) {
     try {
-      entries.push(...(await source.fetchFacts(options.fetch ?? fetch, errors)));
+      entries.push(...(await source.fetchFacts(options.fetch ?? fetch, errors, coverage)));
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
   }
-  return { entries: normalizeEntries(entries), errors, collectedAt: new Date().toISOString() };
+  return { entries: normalizeEntries(entries), errors, coverage, collectedAt: new Date().toISOString() };
 }
 
 // 팩트 시트를 초안 user prompt 섹션으로 포맷.
@@ -314,16 +323,19 @@ async function pageExists(url: string, fact: string, fetchImpl: typeof fetch): P
 async function officialDocs(
   sources: [url: string, label: string, relevant: RegExp[], maxChars: number][],
   fetchImpl: typeof fetch,
-  errors: string[]
+  errors: string[],
+  coverage: FactSheetCoverageReceipt[]
 ): Promise<FactSheetEntry[]> {
   const results = await Promise.allSettled(sources.map(async ([url, label, relevant, maxChars]) => {
     const missing: string[] = [];
-    const entries = await officialDocExcerpt(url, label, relevant, fetchImpl, maxChars, missing);
-    return { entries, missing };
+    const satisfied: FactSheetCoverageReceipt[] = [];
+    const entries = await officialDocExcerpt(url, label, relevant, fetchImpl, maxChars, missing, satisfied);
+    return { entries, missing, satisfied };
   }));
   return results.flatMap((result, index) => {
     if (result.status === "fulfilled") {
       errors.push(...result.value.missing);
+      coverage.push(...result.value.satisfied);
       return result.value.entries;
     }
     errors.push(`${sources[index][0]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
@@ -337,7 +349,8 @@ async function officialDocExcerpt(
   relevant: RegExp | RegExp[],
   fetchImpl: typeof fetch,
   maxChars = 1200,
-  missing?: string[]
+  missing?: string[],
+  coverage?: FactSheetCoverageReceipt[]
 ): Promise<FactSheetEntry[]> {
   const res = await fetchImpl(url, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT),
@@ -353,15 +366,17 @@ async function officialDocExcerpt(
   const paragraphs = [...content.matchAll(/<(tr|p|li|pre)\b[^>]*>([\s\S]*?)<\/\1>/gi)]
     .map((match) => stripHtml(match[2])).filter((text) => text.length >= 30);
   const selected: string[] = [];
+  const retrievedAt = new Date().toISOString();
   // Each selector in officialDocs is mandatory; partial receipts must not imply full coverage.
   for (const pattern of Array.isArray(relevant) ? relevant : [relevant]) {
     const paragraph = paragraphs.find((text) => pattern.test(text));
     if (!paragraph) {
       missing?.push(`${url} missing critical selector: ${pattern}`);
     } else if (selected.includes(paragraph)) {
-      continue;
+      coverage?.push({ sourceUrl: url, selector: String(pattern), retrievedAt });
     } else if ([...selected, paragraph].join("\n\n").length <= maxChars) {
       selected.push(paragraph);
+      coverage?.push({ sourceUrl: url, selector: String(pattern), retrievedAt });
     } else {
       missing?.push(`${url} critical selector exceeds excerpt budget (${maxChars}): ${pattern}`);
     }
@@ -371,7 +386,7 @@ async function officialDocExcerpt(
     throw new Error(`${url} relevant excerpt not found`);
   }
   const excerpt = selected.join("\n\n");
-  return [{ source: label, sourceUrl: res.url || url, fact: excerpt, excerpt, retrievedAt: new Date().toISOString() }];
+  return [{ source: label, sourceUrl: res.url || url, fact: excerpt, excerpt, retrievedAt }];
 }
 
 function stripHtml(value: string): string {

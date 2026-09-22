@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { blogBrand } from "./brand";
-import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "@/lib/anthropic";
+import { anthropic, completedModelText, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "@/lib/anthropic";
+import { runModelRequest } from "./model-request";
 import { CATEGORY_OPTIONS } from "@/lib/categories";
 import { getTrends } from "@/lib/trends";
 import { isAuthorized as gscAuthorized, queryGsc, daysAgo } from "@/lib/gsc";
@@ -40,6 +41,7 @@ type Suggestion = TopicSuggestionContract;
 
 export interface GeneratedSuggestions {
   text: string;
+  suggestions?: Suggestion[];
   usage: {
     inputTokens: number;
     outputTokens: number;
@@ -63,7 +65,7 @@ export interface TopicSuggestWorkerDependencies {
   usage: typeof recordUsage;
 }
 
-const defaultDependencies: TopicSuggestWorkerDependencies = {
+export const defaultTopicSuggestWorkerDependencies: TopicSuggestWorkerDependencies = {
   trends: () => getTrends(false),
   gsc: () => collectGscContext(),
   competition: (keywords) => fetchNaverSerpCompetition(keywords, { limit: 8 }),
@@ -73,7 +75,7 @@ const defaultDependencies: TopicSuggestWorkerDependencies = {
 };
 
 export function createTopicSuggestJobHandler(
-  dependencies: TopicSuggestWorkerDependencies = defaultDependencies
+  dependencies: TopicSuggestWorkerDependencies = defaultTopicSuggestWorkerDependencies
 ): JobHandler {
   return async (context) => handleTopicSuggestJob(context, dependencies);
 }
@@ -163,26 +165,13 @@ async function handleTopicSuggestJob(
   });
   active(context);
 
-  const rawTopicBlockCount = [...generated.text.matchAll(/<topic>/g)].length;
-  const parsedSuggestions = parseSuggestions(generated.text);
-  if (parsedSuggestions.length === 0) {
-    throw new Error(`추천 결과 파싱 실패. raw: ${generated.text.slice(0, 300)}`);
-  }
-  const parseLoss = rawTopicBlockCount - parsedSuggestions.length;
-  let repaired;
-  try {
-    repaired = repairTopicSuggestions({
-      suggestions: parsedSuggestions,
-      opportunities,
-      categoryTargets,
-      existing,
-    });
-  } catch (error) {
-    if (parseLoss > 0 && error instanceof Error) {
-      error.message += ` [XML 파싱 단계 손실: <topic> ${rawTopicBlockCount}개 중 ${parseLoss}개가 필수 태그(title/category/opportunity_id) 누락으로 버려짐]`;
-    }
-    throw error;
-  }
+  const parsedSuggestions = generated.suggestions ?? parseSuggestions(generated.text);
+  const repaired = repairTopicSuggestions({
+    suggestions: parsedSuggestions,
+    opportunities,
+    categoryTargets,
+    existing,
+  });
   const suggestions = repaired.items;
 
   publishProgress(context, 95, "추천 주제 저장", "saving");
@@ -222,6 +211,7 @@ function commitSuggestions(
 ): TopicSuggestResult {
   const conn = db();
   return conn.transaction(() => {
+    active(context);
     const replay = findReceipt(context.job.idempotency_key, conn);
     if (replay) return replay;
     assertFenced(context, conn);
@@ -392,36 +382,40 @@ async function generateSuggestions(
   signal: AbortSignal,
   onText: (chars: number) => void
 ): Promise<GeneratedSuggestions> {
-  const stream = anthropic().messages.stream(
-    {
-      model: DRAFT_MODEL_ID,
-      max_tokens: 64_000,
-      output_config: DRAFT_OUTPUT_CONFIG,
-      system: SUGGESTION_SYSTEM,
-      messages: [{ role: "user", content: prompt }],
-    },
-    { signal }
-  );
-  let chars = 0;
-  stream.on("text", (delta: string) => {
-    chars += delta.length;
-    onText(chars);
-  });
-  const message = await stream.finalMessage();
-  if (message.stop_reason === "max_tokens") {
-    throw new Error("추천 응답이 max_tokens(64000)에 걸려 잘렸습니다.");
-  }
-  const text = message.content.find((block) => block.type === "text");
-  if (!text || text.type !== "text") throw new Error("응답 텍스트 없음");
-  return {
-    text: text.text,
-    usage: {
-      inputTokens: message.usage.input_tokens,
-      outputTokens: message.usage.output_tokens,
-      cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
-      cacheCreateTokens: message.usage.cache_creation_input_tokens ?? 0,
-    },
-  };
+  const generated = await runModelRequest(async (requestSignal) => {
+    const stream = anthropic().messages.stream(
+      {
+        model: DRAFT_MODEL_ID,
+        max_tokens: 64_000,
+        output_config: DRAFT_OUTPUT_CONFIG,
+        system: SUGGESTION_SYSTEM,
+        messages: [{ role: "user", content: prompt }],
+      },
+      { signal: requestSignal, maxRetries: 0 }
+    );
+    let chars = 0;
+    stream.on("text", (delta: string) => {
+      if (requestSignal.aborted) return;
+      chars += delta.length;
+      onText(chars);
+    });
+    const message = await stream.finalMessage();
+    requestSignal.throwIfAborted();
+    const text = completedModelText(message);
+    const suggestions = parseSuggestions(text);
+    return {
+      text,
+      suggestions,
+      usage: {
+        inputTokens: message.usage.input_tokens,
+        outputTokens: message.usage.output_tokens,
+        cacheReadTokens: message.usage.cache_read_input_tokens ?? 0,
+        cacheCreateTokens: message.usage.cache_creation_input_tokens ?? 0,
+      },
+    };
+  }, { signal, timeoutMs: 600_000 });
+  signal.throwIfAborted();
+  return generated;
 }
 
 // 기존 토픽 (운영 중/예약/발행 완료 모두 포함) — 중복 회피용
@@ -835,6 +829,7 @@ function buildPrompt(input: PromptInput): string {
 }
 
 function parseSuggestions(text: string): Suggestion[] {
+  const rawTopicBlockCount = [...text.matchAll(/<topic>/g)].length;
   const matches = text.matchAll(/<topic>([\s\S]*?)<\/topic>/g);
   const out: Suggestion[] = [];
   for (const m of matches) {
@@ -872,6 +867,10 @@ function parseSuggestions(text: string): Suggestion[] {
       expiresAt: expiresValue && !/^(none|없음)$/i.test(expiresValue) ? expiresValue : null,
       evidenceRequired,
     });
+  }
+  if (!out.length) throw new Error(`추천 결과 파싱 실패. raw: ${text.slice(0, 300)}`);
+  if (rawTopicBlockCount !== out.length || rawTopicBlockCount !== [...text.matchAll(/<\/topic>/g)].length) {
+    throw new Error("Malformed topic response: incomplete or invalid topic blocks");
   }
   return out;
 }

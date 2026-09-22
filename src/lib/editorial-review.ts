@@ -1,4 +1,4 @@
-import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "./anthropic";
+import { anthropic, completedModelText, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "./anthropic";
 import { applyTaskFlowPatches, repairPreservationViolations, type RepairContent, type TaskFlowPatch } from "./content-repair";
 import { auditContentSafety, type ContentSafetyAudit } from "./content-safety";
 import { composePublishMarkdown, type ContentEvidenceBundle } from "./content-policy";
@@ -13,12 +13,21 @@ import {
   type EditorialIndependenceMode,
 } from "./editorial-policy";
 import { pickXmlTag } from "./llm-output";
+import { runModelRequest } from "./model-request";
 
 export interface EditorialContext {
   intendedReader: string;
   searchIntent: string;
   evidenceBundle: ContentEvidenceBundle;
+  collectionErrors?: string[];
+  generationModelId?: string | null;
   deterministicAudit: ContentSafetyAudit;
+}
+
+export interface EditorialModelIdentity {
+  status: "same_model" | "different_model" | "unverified";
+  generationModelId: string | null;
+  reviewModelId: string;
 }
 
 export interface EditorialPatch {
@@ -39,6 +48,11 @@ export interface EditorialPatch {
   markdown?: string;
 }
 
+interface EditorialPatchResponse {
+  patches: EditorialPatch[];
+  reasons: string[];
+}
+
 export interface EditorialRepairReceipt {
   patches: EditorialPatch[];
   outcome: "applied" | "guard_rejected" | "malformed" | "unchanged";
@@ -53,6 +67,7 @@ export interface EditorialRepairReceipt {
 export interface EditorialReviewResult {
   modelId: string;
   independenceMode: EditorialIndependenceMode;
+  modelIdentity: EditorialModelIdentity;
   initial: EditorialEvaluation;
   final: EditorialEvaluation;
   initialContent: RepairContent;
@@ -69,32 +84,49 @@ export interface EditorialReviewDependencies {
     independenceMode: EditorialIndependenceMode;
     sequence: 1 | 2;
     signal?: AbortSignal;
-  }) => Promise<string>;
+  }) => Promise<string | EditorialEvaluation>;
   repair: (input: {
     content: RepairContent;
     context: EditorialContext;
     evaluation: EditorialEvaluation;
     signal?: AbortSignal;
-  }) => Promise<string>;
+  }) => Promise<string | EditorialPatchResponse>;
   now?: () => string;
   model?: () => { modelId: string; independenceMode: EditorialIndependenceMode };
 }
 
-export function editorialModelSelection(): { modelId: string; independenceMode: EditorialIndependenceMode } {
-  const configured = process.env.EDITORIAL_REVIEW_MODEL_ID?.trim();
-  if (configured && configured !== DRAFT_MODEL_ID) {
-    return { modelId: configured, independenceMode: "independent_model" };
+export function editorialModelSelection(
+  generationModelId: string | null = null,
+  modelId = process.env.EDITORIAL_REVIEW_MODEL_ID?.trim() || DRAFT_MODEL_ID
+): { modelId: string; independenceMode: EditorialIndependenceMode; modelIdentity: EditorialModelIdentity } {
+  // Application profile ARNs are opaque routing identities, not model identities.
+  const namedModel = (id: string | null) => {
+    const name = id?.trim().replace(/^arn:[^:]+:bedrock:[^:]*:[^:]*:(?:foundation-model|inference-profile)\//, "")
+      .replace(/^(?:global|us|eu|apac)\./, "");
+    return name?.match(/^anthropic\.claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:-v\d+:\d+)?$/);
+  };
+  const generator = namedModel(generationModelId);
+  const reviewer = namedModel(modelId);
+  let status: EditorialModelIdentity["status"] = "unverified";
+  if (generator && reviewer) {
+    if (generator[0] === reviewer[0]) status = "same_model";
+    else if (generator.slice(1).join(":") !== reviewer.slice(1).join(":")) status = "different_model";
   }
-  return { modelId: configured || DRAFT_MODEL_ID, independenceMode: "same_model_fresh_context" };
+  return {
+    modelId,
+    independenceMode: status === "different_model" ? "independent_model" : "same_model_fresh_context",
+    modelIdentity: { status, generationModelId, reviewModelId: modelId },
+  };
 }
 
 export async function runEditorialReview(
   input: { content: RepairContent; context: EditorialContext; signal?: AbortSignal },
   dependencies: EditorialReviewDependencies = defaultEditorialReviewDependencies
 ): Promise<EditorialReviewResult> {
+  input.signal?.throwIfAborted();
   const now = dependencies.now ?? (() => new Date().toISOString());
-  const selection = (dependencies.model ?? editorialModelSelection)();
-  const baselineAudit = deterministicAudit(input.content, input.context.evidenceBundle);
+  const selection = editorialModelSelection(input.context.generationModelId, dependencies.model?.().modelId);
+  const baselineAudit = deterministicAudit(input.content, input.context.evidenceBundle, input.context.collectionErrors);
   const reviewContext = { ...input.context, deterministicAudit: baselineAudit };
   let initial = await safeEvaluate(input.content, reviewContext, 1, selection, input.signal, dependencies);
   initial = enforceDeterministicBlocks(initial, baselineAudit);
@@ -115,14 +147,21 @@ export async function runEditorialReview(
   let candidate = input.content;
   let outcome: EditorialRepairReceipt["outcome"] = "malformed";
   let reasons: string[] = [];
-  let receiptAudit = input.context.deterministicAudit;
+  let receiptAudit = baselineAudit;
   try {
-    patches = parseEditorialPatches(await dependencies.repair({
+    const raw = await dependencies.repair({
       content: input.content,
       context: reviewContext,
       evaluation: initial,
       signal: input.signal,
-    }), (reason) => reasons.push(reason));
+    });
+    input.signal?.throwIfAborted();
+    if (typeof raw === "string") {
+      patches = parseEditorialPatches(raw, (reason) => reasons.push(reason));
+    } else {
+      patches = raw.patches;
+      reasons.push(...raw.reasons);
+    }
     receiptAudit = baselineAudit;
     const previousBlocks = new Set(
       baselineAudit.findings.filter((finding) => finding.level === "block").map((finding) => finding.code)
@@ -135,7 +174,7 @@ export async function runEditorialReview(
         const allowsHeadingChange = patch.operation === "delete_section" || patch.operation === "move_section_before";
         const preservation = repairPreservationViolations(candidate, trial, input.context.evidenceBundle)
           .filter((violation) => !(allowsHeadingChange && violation === "기존 헤딩 삭제·순서 변경"));
-        const trialAudit = deterministicAudit(trial, input.context.evidenceBundle);
+        const trialAudit = deterministicAudit(trial, input.context.evidenceBundle, input.context.collectionErrors);
         const introducedBlocks = trialAudit.findings
           .filter((finding) => finding.level === "block" && !previousBlocks.has(finding.code))
           .map((finding) => `새 deterministic block: ${finding.code}`);
@@ -160,11 +199,13 @@ export async function runEditorialReview(
       patches = accepted;
     }
   } catch (error) {
+    input.signal?.throwIfAborted();
+    if (error instanceof Error && error.name === "TimeoutError") throw error;
     reasons = [error instanceof Error ? error.message : String(error)];
     candidate = input.content;
   }
 
-  const candidateAudit = deterministicAudit(candidate, input.context.evidenceBundle);
+  const candidateAudit = deterministicAudit(candidate, input.context.evidenceBundle, input.context.collectionErrors);
   const repairedContext = { ...input.context, deterministicAudit: candidateAudit };
   let final = await safeEvaluate(candidate, repairedContext, 2, selection, input.signal, dependencies);
   if (final.verdict === "REPAIRABLE") {
@@ -240,13 +281,16 @@ async function safeEvaluate(
 ): Promise<EditorialEvaluation> {
   try {
     const raw = await dependencies.evaluate({ content, context, sequence, signal, ...selection });
-    return normalizeEditorialEvaluation(parseEditorialEvaluation(raw));
+    signal?.throwIfAborted();
+    return typeof raw === "string" ? normalizeEditorialEvaluation(parseEditorialEvaluation(raw)) : raw;
   } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof Error && error.name === "TimeoutError") throw error;
     return failClosedEditorialEvaluation(error);
   }
 }
 
-function deterministicAudit(content: RepairContent, evidenceBundle: ContentEvidenceBundle): ContentSafetyAudit {
+function deterministicAudit(content: RepairContent, evidenceBundle: ContentEvidenceBundle, collectionErrors?: string[]): ContentSafetyAudit {
   const finalLead = composePublishMarkdown(content.bodyMd, content.metaDescription).markdown
     .split(/\n{2,}/).map((part) => part.trim()).find(Boolean) ?? "";
   return auditContentSafety({
@@ -255,6 +299,7 @@ function deterministicAudit(content: RepairContent, evidenceBundle: ContentEvide
     bodyMd: content.bodyMd,
     finalLead,
     evidenceBundle,
+    collectionErrors,
     strict: true,
   });
 }
@@ -411,37 +456,37 @@ PASS는 독자가 안전하게 실행할 수 있고 근거·제목·대상 독�
 트러블슈팅은 진단 자체가 필요한 기능 제공자를 꺼버리는 경우를 반드시 점검합니다. 예를 들어 자동완성을 검사하면서 언어 확장도 끄는 Extension Bisect는 동일한 기준으로 단순 정상/실패를 판정할 수 없습니다. 필수 확장이 꺼진 경우의 중단 조건이나 대체 격리 절차가 없으면 verification_incomplete로 지적하세요. 자동완성 목록이 보인다는 사실과 필요한 언어의 메서드/속성 후보가 정상이라는 사실도 구분해야 하며, 단어/스니펫만 보이는 경우를 확인하지 않고 '큰 문제가 아니다'라고 안심시키면 원인 단정으로 지적하세요.
 반드시 <evaluation> 안에 JSON만 반환합니다. 형식: {"scores":{"taskCompletion":1,"factualDiscipline":1,"titleAlignment":1,"nonDeveloperFit":1,"naturalness":1,"structure":1},"findings":[{"code":"verification_incomplete","severity":"block","detail":"...","location":"..."}],"verdict":"PASS|REPAIRABLE|RESEARCH_REQUIRED|REJECTED","confidence":0.0}`;
 
-async function evaluateWithClaude(input: Parameters<EditorialReviewDependencies["evaluate"]>[0]): Promise<string> {
+async function evaluateWithClaude(input: Parameters<EditorialReviewDependencies["evaluate"]>[0]): Promise<EditorialEvaluation> {
   const evidence = input.context.evidenceBundle.entries.map((entry) => `[${entry.type}:${entry.id}] ${entry.fact} (${entry.sourceUrl ?? entry.source})`).join("\n") || "(구조화 근거 없음)";
   const deterministic = JSON.stringify(input.context.deterministicAudit);
-  const response = await anthropic().messages.create({
-    model: input.modelId,
-    max_tokens: 3_000,
-    output_config: DRAFT_OUTPUT_CONFIG,
-    system: REVIEW_SYSTEM_PROMPT,
-    messages: [{ role: "user", content: `독자: ${input.context.intendedReader}\n검색 의도: ${input.context.searchIntent}\n검토 순서: ${input.sequence}\n\n근거 번들:\n${evidence}\n\n결정적 감사:\n${deterministic}\n\n<title>${input.content.title}</title>\n<meta>${input.content.metaDescription}</meta>\n<body>${input.content.bodyMd}</body>` }],
-  }, input.signal ? { signal: input.signal } : undefined);
-  if (response.stop_reason === "max_tokens") throw new Error("편집 평가 응답이 토큰 한도로 잘렸습니다. 평가 완료로 처리하지 않습니다.");
-  const text = response.content.filter((item) => item.type === "text").map(item => item.text).join("\n");
-  if (!text.trim()) throw new Error(`편집 평가에 텍스트 응답이 없습니다 (stop_reason=${response.stop_reason}).`);
-  return text;
+  return runModelRequest(async (signal) => {
+    const response = await anthropic().messages.create({
+      model: input.modelId,
+      max_tokens: 3_000,
+      output_config: DRAFT_OUTPUT_CONFIG,
+      system: REVIEW_SYSTEM_PROMPT,
+      messages: [{ role: "user", content: `독자: ${input.context.intendedReader}\n검색 의도: ${input.context.searchIntent}\n검토 순서: ${input.sequence}\n\n근거 번들:\n${evidence}\n\ncollection_errors (수집 실패는 확인 완료가 아님):\n${JSON.stringify(input.context.collectionErrors ?? null)}\n\n결정적 감사:\n${deterministic}\n\n<title>${input.content.title}</title>\n<meta>${input.content.metaDescription}</meta>\n<body>${input.content.bodyMd}</body>` }],
+    }, { signal, maxRetries: 0 });
+    return normalizeEditorialEvaluation(parseEditorialEvaluation(completedModelText(response)));
+  }, { signal: input.signal });
 }
 
-async function repairWithClaude(input: Parameters<EditorialReviewDependencies["repair"]>[0]): Promise<string> {
-  const response = await anthropic().messages.create({
-    model: DRAFT_MODEL_ID,
-    max_tokens: 8_000,
-    output_config: DRAFT_OUTPUT_CONFIG,
-    system: `당신은 편집 finding만 한 번 최소 수정하는 patch 생성기입니다. 전체 글을 다시 쓰지 않습니다. 기존의 지원되는 사실, 링크, 코드, 표, 헤딩과 순서를 보존합니다. 새 사실·수치·경험을 만들지 않습니다.
+async function repairWithClaude(input: Parameters<EditorialReviewDependencies["repair"]>[0]): Promise<EditorialPatchResponse> {
+  return runModelRequest(async (signal) => {
+    const response = await anthropic().messages.create({
+      model: DRAFT_MODEL_ID,
+      max_tokens: 8_000,
+      output_config: DRAFT_OUTPUT_CONFIG,
+      system: `당신은 편집 finding만 한 번 최소 수정하는 patch 생성기입니다. 전체 글을 다시 쓰지 않습니다. 기존의 지원되는 사실, 링크, 코드, 표, 헤딩과 순서를 보존합니다. 새 사실·수치·경험을 만들지 않습니다.
 <patches> 안에 JSON 배열만 반환합니다. operation은 replace_title, replace_meta, replace_text, delete_text, append_section, replace_section, delete_section, move_section_before 중 하나입니다. replace_text/delete_text는 정확한 짧은 원문 target을 사용합니다. 섹션 삭제는 targetHeading, 섹션 이동은 targetHeading과 beforeHeading을 사용합니다. 섹션 patch는 heading, markdown, replace_section이면 targetHeading을 사용합니다.
 응답 예: <patches>[{"operation":"replace_text","target":"정확한 원문 한 문장","replacement":"같은 문맥의 수정 문장"}]</patches>
 설명이나 계획을 먼저 쓰지 말고 <patches>로 시작하세요. 산문 한 문장의 교체에는 replace_text를 사용하고 줄바꿈·헤딩·표·코드 변경을 섞지 마세요. 필요한 단락을 추가하려면 replace_section으로 원문 구조를 보존한 섹션을 반환하세요.`,
-    messages: [{ role: "user", content: `finding:\n${JSON.stringify(input.evaluation.findings)}\n\n허용 근거:\n${JSON.stringify(input.context.evidenceBundle.entries)}\n\n<title>${input.content.title}</title>\n<meta>${input.content.metaDescription}</meta>\n<body>${input.content.bodyMd}</body>` }],
-  }, input.signal ? { signal: input.signal } : undefined);
-  if (response.stop_reason === "max_tokens") throw new Error("편집 수정 응답이 토큰 한도로 잘렸습니다. 불완전한 patch는 적용하지 않습니다.");
-  const text = response.content.filter((item) => item.type === "text").map(item => item.text).join("\n");
-  if (!text.trim()) throw new Error(`편집 수정에 텍스트 응답이 없습니다 (stop_reason=${response.stop_reason}).`);
-  return text;
+      messages: [{ role: "user", content: `finding:\n${JSON.stringify(input.evaluation.findings)}\n\n허용 근거:\n${JSON.stringify(input.context.evidenceBundle.entries)}\n\ncollection_errors:\n${JSON.stringify(input.context.collectionErrors ?? null)}\n\n<title>${input.content.title}</title>\n<meta>${input.content.metaDescription}</meta>\n<body>${input.content.bodyMd}</body>` }],
+    }, { signal, maxRetries: 0 });
+    const reasons: string[] = [];
+    const patches = parseEditorialPatches(completedModelText(response), (reason) => reasons.push(reason));
+    return { patches, reasons };
+  }, { signal: input.signal });
 }
 
 export const defaultEditorialReviewDependencies: EditorialReviewDependencies = {

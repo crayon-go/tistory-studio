@@ -507,7 +507,7 @@ export function releaseOrphanedItems(conn: Database.Database): number {
          SELECT post_id FROM publish_job_items WHERE status = 'uncertain'
        ) AND schedule_verification_detail = 'publishing'`
     ).run();
-    return fenced + conn.prepare(
+    const released = conn.prepare(
       `UPDATE publish_job_items
           SET status = 'cancelled', step = '중단된 배치 정리', progress = 100,
               error = COALESCE(error, '이전 배치가 종료되어 발행되지 않았습니다.'),
@@ -520,6 +520,35 @@ export function releaseOrphanedItems(conn: Database.Database): number {
                AND j.status IN ('succeeded', 'failed', 'cancelled')
           )`
     ).run().changes;
+    // A surviving remote sequence is evidence even if an old item ledger was
+    // lost. Recreate only an uncertain local receipt, never a remote save.
+    const missing = conn.prepare(`SELECT d.id, d.topic_id, d.title, d.tags,
+        COALESCE(d.tistory_category, t.category) AS category, d.tistory_draft_sequence
+      FROM drafts d JOIN topics t ON t.id = d.topic_id
+      WHERE t.status = 'ready' AND d.tistory_draft_sequence IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.draft_id = d.id AND p.cancelled_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM publish_job_items pji WHERE pji.draft_id = d.id AND (
+          pji.status IN ('pending','running','submitting','uncertain') OR
+          (pji.mode = 'draft' AND pji.status = 'scheduled' AND pji.handoff_at IS NULL)))`).all() as {
+            id: number; topic_id: number; title: string | null; tags: string | null;
+            category: string; tistory_draft_sequence: number;
+          }[];
+    if (missing.length) {
+      const message = "원격 임시저장 번호는 남아 있지만 작업 이력이 없습니다. 임시저장함과 글 목록을 직접 확인하세요.";
+      const recovered = conn.prepare(`INSERT INTO jobs
+        (type, status, payload, error, queue_version, available_at_ms, attempts, max_attempts, finished_at_ms, resource_key)
+        VALUES (?, 'failed', ?, ?, 1, ?, 1, 1, ?, 'tistory.write')`)
+        .run(PUBLISH_JOB_TYPE, JSON.stringify({ recovery: "missing_draft_ledger" }), message, Date.now(), Date.now());
+      for (const [position, draft] of missing.entries()) {
+        conn.prepare(`INSERT INTO publish_job_items
+          (job_id, position, draft_id, topic_id, title, category, scheduled_at, payload, status, mode, error, step, progress)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'uncertain', 'draft', ?, '임시저장 이력 확인 필요', 100)`)
+          .run(recovered.lastInsertRowid, position, draft.id, draft.topic_id, draft.title ?? "", draft.category,
+            new Date().toISOString(), JSON.stringify({ recoveredDraftSequence: draft.tistory_draft_sequence,
+              tags: (draft.tags ?? "").split(",").map(tag => tag.trim()).filter(Boolean) }), message);
+      }
+    }
+    return fenced + released + missing.length;
   })();
 }
 
@@ -533,7 +562,8 @@ function readyRows(conn: Database.Database): ReadyRow[] {
      FROM topics t JOIN drafts d ON d.topic_id = t.id
      LEFT JOIN draft_content_audits a
        ON a.draft_id = d.id AND a.draft_revision = d.revision
-     WHERE t.status = 'ready'
+      WHERE t.status = 'ready'
+        AND d.tistory_draft_sequence IS NULL
        AND NOT EXISTS (
          SELECT 1 FROM posts p
           WHERE p.draft_id = d.id AND p.scheduled_at IS NOT NULL AND p.cancelled_at IS NULL

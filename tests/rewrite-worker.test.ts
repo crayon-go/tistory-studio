@@ -6,6 +6,7 @@ import { after, before, beforeEach, describe, it } from "node:test";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tistory-rewrite-worker-"));
 process.env.TISTORY_DATA_DIR = tmpDir;
+process.env.TISTORY_BLOG_URL = "https://example.tistory.com";
 
 let dbMod: typeof import("../src/lib/db");
 let jobs: typeof import("../src/lib/jobs");
@@ -38,6 +39,40 @@ after(() => {
 });
 
 describe("durable rewrite workers", () => {
+  it("rejects a stale foreign suggestion before page, GSC or paid model calls", async () => {
+    const taskId = insertTask();
+    const queued = rewriteJobs.enqueueRewriteSuggest(taskId, null);
+    dbMod.db().prepare("UPDATE content_refresh_tasks SET page = 'https://foreign.example.test/123' WHERE id = ?").run(taskId);
+    let calls = 0;
+    const unexpected = () => { calls++; throw new Error("unexpected dependency call"); };
+    const handler = rewriteWorker.createRewriteSuggestHandler(dependencies({
+      fetchPost: unexpected, queryPage: unexpected, suggest: unexpected, isGscAuthorized: unexpected, usage: unexpected,
+    }));
+    await worker.runWorkerOnce({ owner: "ownership-test", handlers: { "rewrite.suggest": handler } });
+    assert.equal(calls, 0);
+    assert.equal(jobs.getJob(queued.job.id)?.status, "failed");
+    assert.match(jobs.getJob(queued.job.id)?.error ?? "", /configured TISTORY_BLOG_URL/);
+    assert.deepEqual(dbMod.db().prepare("SELECT suggestion_revision FROM content_refresh_tasks WHERE id = ?").get(taskId), { suggestion_revision: 0 });
+  });
+
+  for (const [page, postId] of [["https://foreign.example.test/123", 123], ["https://example.tistory.com/123", 456]] as const) {
+    it(`rejects persisted apply target ${page} with ID ${postId} before browser dispatch`, async () => {
+      const queued = rewriteJobs.enqueueRewriteApply(insertTask(true));
+      dbMod.db().prepare("UPDATE rewrite_apply_attempts SET page = ?, post_id = ? WHERE id = ?")
+        .run(page, postId, queued.attempt.id);
+      let edits = 0;
+      const handler = rewriteWorker.createRewriteApplyHandler(dependencies({
+        edit: async () => { edits++; throw new Error("unexpected browser dispatch"); },
+      }));
+      await worker.runWorkerOnce({ owner: "ownership-test", handlers: { "rewrite.apply": handler } });
+      assert.equal(edits, 0);
+      assert.equal(jobs.getJob(queued.job.id)?.status, "failed");
+      assert.match(jobs.getJob(queued.job.id)?.error ?? "", /configured TISTORY_BLOG_URL/);
+      assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.submission_token, null);
+      assert.equal(dbMod.db().prepare("SELECT completed_count FROM content_refresh_history").get(), undefined);
+    });
+  }
+
   it("persists a generated suggestion and its diagnosis without live calls", async () => {
     const taskId = insertTask();
     const queued = rewriteJobs.enqueueRewriteSuggest(taskId, "known facts");
@@ -112,6 +147,88 @@ describe("durable rewrite workers", () => {
     assert.equal(jobs.getJob(queued.job.id)?.status, "failed");
     assert.equal(dbMod.db().prepare("SELECT completed_count FROM content_refresh_history").get(), undefined);
   });
+
+  it("keeps a pre-fence parent shutdown prepared and retries the same attempt", async () => {
+    const queued = rewriteJobs.enqueueRewriteApply(insertTask(true));
+    const parent = new AbortController();
+    const handler = rewriteWorker.createRewriteApplyHandler(dependencies({
+      edit: async ({ signal }) => {
+        parent.abort("SIGTERM");
+        signal?.throwIfAborted();
+        throw new Error("expected shutdown");
+      },
+    }));
+    await worker.runWorkerOnce({ owner: "shutdown", signal: parent.signal, handlers: { "rewrite.apply": handler } });
+    assert.equal(jobs.getJob(queued.job.id)?.status, "pending");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "prepared");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.submission_token, null);
+    dbMod.db().prepare("UPDATE jobs SET available_at_ms = 0 WHERE id = ?").run(queued.job.id);
+    let clicks = 0;
+    await worker.runWorkerOnce({ owner: "restarted", handlers: {
+      "rewrite.apply": rewriteWorker.createRewriteApplyHandler(dependencies({
+        edit: async (params) => {
+          params.onSubmissionStart?.();
+          clicks++;
+          return { introReplaced: true, imagesBefore: 1, imagesAfter: 1, bodyLenBefore: 300, bodyLenAfter: 300 };
+        },
+      })),
+    } });
+    assert.equal(clicks, 1);
+    assert.equal(jobs.getJob(queued.job.id)?.status, "succeeded");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "applied");
+  });
+
+  it("distinguishes a live operator cancellation from the original claimed snapshot", async () => {
+    const queued = rewriteJobs.enqueueRewriteApply(insertTask(true));
+    const handler = rewriteWorker.createRewriteApplyHandler(dependencies({
+      edit: async (params) => {
+        jobs.requestJobCancellation(queued.job.id);
+        params.onProgress?.("cancel", 10);
+        throw new Error("expected cancellation");
+      },
+    }));
+    await worker.runWorkerOnce({ owner: "cancel", handlers: { "rewrite.apply": handler } });
+    assert.equal(jobs.getJob(queued.job.id)?.status, "cancelled");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "cancelled");
+  });
+
+  it("does not let a lease-lost pre-fence handler mutate its successor's attempt", async () => {
+    const queued = rewriteJobs.enqueueRewriteApply(insertTask(true));
+    const handler = rewriteWorker.createRewriteApplyHandler(dependencies({
+      edit: async (params) => {
+        const current = jobs.getJob(queued.job.id)!;
+        const nowMs = current.lease_expires_at_ms! + 1;
+        jobs.recoverStaleJobs({ nowMs });
+        assert.ok(jobs.claimJob({ id: current.id, owner: "successor", nowMs: nowMs + 5_000 }));
+        dbMod.db().prepare("UPDATE rewrite_apply_attempts SET last_error = 'successor evidence' WHERE id = ?").run(queued.attempt.id);
+        params.onProgress?.("lost", 10);
+        throw new Error("old handler unwinding");
+      },
+    }));
+    await worker.runWorkerOnce({ owner: "old", handlers: { "rewrite.apply": handler } });
+    assert.equal(jobs.getJob(queued.job.id)?.lease_owner, "successor");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, "prepared");
+    assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.last_error, "successor evidence");
+  });
+
+  for (const outcome of ["success", "error"]) {
+    it(`retains post-fence ${outcome} semantics during parent shutdown`, async () => {
+      const queued = rewriteJobs.enqueueRewriteApply(insertTask(true));
+      const parent = new AbortController();
+      const handler = rewriteWorker.createRewriteApplyHandler(dependencies({
+        edit: async (params) => {
+          params.onSubmissionStart?.();
+          parent.abort("SIGTERM");
+          assert.equal(params.signal?.aborted, false);
+          if (outcome === "error") throw new Error("remote outcome lost");
+          return { introReplaced: true, imagesBefore: 1, imagesAfter: 1, bodyLenBefore: 300, bodyLenAfter: 300 };
+        },
+      }));
+      await worker.runWorkerOnce({ owner: "shutdown", signal: parent.signal, handlers: { "rewrite.apply": handler } });
+      assert.equal(rewriteJobs.getRewriteApplyAttempt(queued.attempt.id)?.state, outcome === "success" ? "applied" : "uncertain");
+      assert.equal(jobs.getJob(queued.job.id)?.status, outcome === "success" ? "succeeded" : "failed");
+    });
+  }
 
   it("resumes measurements and records per-row errors", async () => {
     const first = appliedAttempt("https://example.test/1");

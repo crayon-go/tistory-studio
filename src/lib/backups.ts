@@ -5,6 +5,7 @@ import Database from "better-sqlite3";
 import { closeDb, dataDir, db, dbPath, migrateDatabase } from "./db";
 import { readBackupSchedulerState, writeBackupSchedulerState } from "./runtime-status";
 import { runtimeJoin, runtimeResolve } from "./runtime-path";
+import { assertTestBackupDir } from "./test-data-guard";
 import type {
   BackupInfo,
   BackupKind,
@@ -28,9 +29,11 @@ export class BackupRestoreConflictError extends Error {
 }
 
 export function backupDir(): string {
-  return process.env.TISTORY_BACKUP_DIR
+  const directory = process.env.TISTORY_BACKUP_DIR
     ? runtimeResolve(process.env.TISTORY_BACKUP_DIR)
     : runtimeJoin(dataDir(), "backups");
+  assertTestBackupDir(directory, dataDir());
+  return directory;
 }
 
 export async function createDbBackup(kind: BackupKind = "manual", now = new Date()): Promise<BackupInfo> {
@@ -156,6 +159,7 @@ function readRestoreEffects(conn: Database.Database): Set<string> {
        FROM content_refresh_history WHERE completed_count > 0 OR last_completed_at IS NOT NULL`,
     `SELECT id, source_url, target_url, status, result, created_at FROM internal_backlinks`,
     `SELECT page, post_id, ads_inserted, cta_inserted, detail, applied_at FROM harvest_monetized`,
+    `SELECT kind, entity_id, evidence FROM deleted_remote_effects`,
   ];
   return conn.transaction(() => new Set(queries.flatMap((sql, index) =>
     conn.prepare(sql).raw().all().map((row) => JSON.stringify([index, row]))
@@ -228,15 +232,23 @@ export function selectAutomaticRetention(backups: BackupInfo[]): Set<string> {
   return retained;
 }
 
-export function automaticBackupDue(now = new Date(), backups = listDbBackups(Number.MAX_SAFE_INTEGER)): boolean {
-  const latest = backups.find((backup) => backup.kind === "automatic");
-  if (!latest) return true;
-  return Date.parse(latest.createdAt) < mostRecentBackupDue(now).getTime();
+export async function automaticBackupDue(now = new Date(), backups = listDbBackups(Number.MAX_SAFE_INTEGER)): Promise<boolean> {
+  const dueAt = mostRecentBackupDue(now).getTime();
+  for (const backup of backups) {
+    if (backup.kind !== "automatic" || !backup.size || Date.parse(backup.createdAt) < dueAt) continue;
+    try {
+      await verifyDbBackup(backup.name);
+      return false;
+    } catch {
+      // A filename alone is not evidence of a usable daily backup.
+    }
+  }
+  return true;
 }
 
 export async function runDueAutomaticBackup(now = new Date()): Promise<BackupInfo | null> {
-  if (!automaticBackupDue(now)) return null;
   const previous = readBackupSchedulerState();
+  if (!previous?.lastError && !(await automaticBackupDue(now))) return null;
   const attemptAt = now.toISOString();
   writeBackupSchedulerState({
     version: 1,
@@ -249,9 +261,36 @@ export async function runDueAutomaticBackup(now = new Date()): Promise<BackupInf
     deletedAtLastRun: 0,
   });
   try {
-    const backup = await createDbBackup("automatic", now);
+    const directory = backupDir();
+    fs.mkdirSync(directory, { recursive: true });
+    const backupTime = new Date(now);
+    // Reserve a fresh name exclusively, including when restarting at the same timestamp.
+    for (;;) {
+      const name = `auto-${backupTime.toISOString().replace(/[:.]/g, "-")}.db`;
+      try {
+        fs.closeSync(fs.openSync(runtimeJoin(directory, name), "wx"));
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        backupTime.setTime(backupTime.getTime() + 1);
+      }
+    }
+    const backup = await createDbBackup("automatic", backupTime);
     const verification = await verifyDbBackup(backup.name);
-    const retention = pruneAutomaticBackups();
+    const automatic = listDbBackups(Number.MAX_SAFE_INTEGER).filter((item) => item.kind === "automatic");
+    const valid = [backup];
+    for (const item of automatic) {
+      if (item.name === backup.name || !item.size) continue;
+      try {
+        await verifyDbBackup(item.name);
+        valid.push(item);
+      } catch {
+        // Preserve invalid evidence, even on later daily retention runs.
+      }
+    }
+    const retainedNames = selectAutomaticRetention(valid);
+    const deleted = valid.filter((item) => !retainedNames.has(item.name));
+    for (const item of deleted) fs.unlinkSync(item.path);
     writeBackupSchedulerState({
       version: 1,
       lastAttemptAt: attemptAt,
@@ -259,8 +298,8 @@ export async function runDueAutomaticBackup(now = new Date()): Promise<BackupInf
       lastVerifiedAt: verification.verifiedAt,
       lastBackupName: backup.name,
       lastError: null,
-      retainedAutomatic: retention.retained.length,
-      deletedAtLastRun: retention.deleted.length,
+      retainedAutomatic: automatic.length - deleted.length,
+      deletedAtLastRun: deleted.length,
     });
     return backup;
   } catch (error) {
@@ -282,11 +321,11 @@ export async function runDueAutomaticBackup(now = new Date()): Promise<BackupInf
 export function startBackupScheduler(
   signal: AbortSignal,
   options: { onError?: (error: unknown) => void; now?: () => Date } = {}
-): () => void {
+): () => Promise<void> {
   const now = options.now ?? (() => new Date());
   let timer: NodeJS.Timeout | null = null;
   let stopped = false;
-  let running = false;
+  let running: Promise<void> | null = null;
   const schedule = () => {
     if (stopped || signal.aborted) return;
     const current = now();
@@ -294,25 +333,24 @@ export function startBackupScheduler(
     timer = setTimeout(run, delay);
     timer.unref();
   };
-  const run = async () => {
+  const run = () => {
     if (running || stopped || signal.aborted) return;
-    running = true;
-    try {
-      await runDueAutomaticBackup(now());
-    } catch (error) {
+    running = runDueAutomaticBackup(now()).then(() => {}, (error) => {
       options.onError?.(error);
-    } finally {
-      running = false;
+    }).finally(() => {
+      running = null;
       schedule();
-    }
+    });
   };
-  const stop = () => {
+  const stop = async () => {
     stopped = true;
     if (timer) clearTimeout(timer);
-    signal.removeEventListener("abort", stop);
+    signal.removeEventListener("abort", onAbort);
+    await running;
   };
-  signal.addEventListener("abort", stop, { once: true });
-  void run();
+  const onAbort = () => { void stop().catch(() => {}); };
+  signal.addEventListener("abort", onAbort, { once: true });
+  run();
   return stop;
 }
 

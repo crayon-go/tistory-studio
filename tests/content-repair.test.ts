@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   repairPreservationViolations,
   runContentRepair,
   tidyTitle,
   applyDeterministicTargetedRepairs,
+  applyTaskFlowPatches,
+  defaultContentRepairDependencies,
   type RepairContent,
 } from "../src/lib/content-repair";
 import { deriveContentQualityState } from "../src/lib/content-safety";
 import { CONTENT_POLICY_VERSION, type ContentEvidenceBundle } from "../src/lib/content-policy";
+import { anthropic } from "../src/lib/anthropic";
 
 const emptyEvidence: ContentEvidenceBundle = {
   policyVersion: CONTENT_POLICY_VERSION,
@@ -51,6 +55,8 @@ describe("closed-loop content repair", () => {
     assert.equal(result.qualityState, "RESEARCH_REQUIRED");
     assert.equal(rewrites, 0);
     assert.equal(result.attempts[0].result, "research_required");
+    assert.deepEqual(result.collectionErrors, ["official source unavailable"]);
+    assert.deepEqual(result.attempts[0].collectionErrors, result.collectionErrors);
   });
 
   it("repairs a 153-style troubleshooting flow missing rollback", async () => {
@@ -104,26 +110,185 @@ describe("closed-loop content repair", () => {
     const result = await runContentRepair(input({
       title: "Gemini 무료 vs 유료 요금 비교",
       metaDescription: "Gemini 요금과 플랜 차이를 비교합니다.",
-      bodyMd: "| 비교 축 | 무료 | 유료 |\n|---|---|---|\n| 가격 | 0원 | 20달러 |",
+      bodyMd: "| 플랜 | 가격 |\n|---|---|\n| 무료 | 0원 |\n| 유료 | 20달러 |",
     }), {
       rewrite: async ({ content }) => { rewrites++; return content; },
       fetchEvidence: async () => ({
-        errors: [],
+        errors: ["optional related article fetch failed"],
         entries: [{
           id: "gemini-plan",
           type: "OFFICIAL_SOURCE",
-          source: "Google Gemini plans",
+          source: "Gemini 플랜 가격",
           sourceUrl: "https://example.test/gemini",
-          fact: "Gemini 무료 가격 0원, 유료 가격 20달러 플랜",
+          fact: "Gemini 플랜 가격\n| 플랜 | 가격 |\n|---|---|\n| 무료 | 0원 |\n| 유료 | 20달러 |",
           excerpt: "Official plan excerpt",
           retrievedAt: "2026-07-12T00:00:00.000Z",
         }],
       }),
     });
-    assert.equal(rewrites, 0);
+    assert.equal(rewrites, 0, JSON.stringify(result.audit.findings));
     assert.equal(result.evidenceBundle.entries.some((entry) => entry.id === "gemini-plan"), true);
     assert.equal(result.attempts[0].evidenceAdditions.length, 1);
+    assert.deepEqual(result.collectionErrors, ["optional related article fetch failed"]);
     assert.ok(["PASSED", "PASSED_WITH_WARNINGS"].includes(result.qualityState));
+  });
+
+  it("retains optional collection failures without making a safe article research-required", async () => {
+    const collectionErrors = ["optional related article fetch failed"];
+    const result = await runContentRepair({
+      ...input({ title: "도구 실행 조건", metaDescription: "실행 조건을 설명합니다.", bodyMd: "대부분의 환경에서 실행됩니다." }),
+      collectionErrors,
+    }, {
+      rewrite: async ({ content, collectionErrors: errors }) => {
+        assert.deepEqual(errors, collectionErrors);
+        return { ...content, bodyMd: "실행 환경의 조건을 확인하세요." };
+      },
+      fetchEvidence: async () => { throw new Error("optional failures must not force fetching"); },
+    });
+    assert.deepEqual(result.collectionErrors, collectionErrors);
+    assert.deepEqual(result.attempts[0].collectionErrors, collectionErrors);
+    assert.ok(["PASSED", "PASSED_WITH_WARNINGS"].includes(result.qualityState));
+  });
+
+  it("merges existing and fresh collection errors in stable order, including partial fetch success", async () => {
+    const result = await runContentRepair({
+      ...input({ title: "Gemini 무료 vs 유료 플랜 비교", metaDescription: "플랜을 비교합니다.", bodyMd: "| 항목 | 무료 | 유료 |\n|---|---|---|\n| 대상 | 개인 | 업무 |" }),
+      collectionErrors: ["old failure", "old failure"],
+    }, {
+      rewrite: async () => { throw new Error("research blocks must not be rewritten"); },
+      fetchEvidence: async ({ collectionErrors }) => {
+        assert.deepEqual(collectionErrors, ["old failure"]);
+        return {
+          errors: ["old failure", "fresh failure"],
+          entries: [{ id: "partial", type: "OFFICIAL_SOURCE", source: "help", sourceUrl: "https://example.test/help", fact: "Gemini 도움말", retrievedAt: emptyEvidence.collectedAt }],
+        };
+      },
+    });
+    assert.deepEqual(result.collectionErrors, ["old failure", "fresh failure"]);
+    assert.deepEqual(result.attempts[0].collectionErrors, result.collectionErrors);
+    assert.equal(result.evidenceBundle.entries[0].id, "partial");
+    assert.equal(result.qualityState, "RESEARCH_REQUIRED");
+  });
+
+  it("protects complete long and tilde fence bytes, order, and multiplicity", () => {
+    for (const marker of ["~~~", "````", "~~~~~"]) {
+      const code = `${marker}text\n\`\`\`\nkeep literal\n${marker}  `;
+      const before = { title: "Code examples", metaDescription: "", bodyMd: `${code}\n\n${code}` };
+      for (const bodyMd of [before.bodyMd.replace("keep literal", "changed"), code, before.bodyMd.trimEnd()]) {
+        assert.ok(repairPreservationViolations(before, { ...before, bodyMd }, emptyEvidence).some((item) => item.includes("코드 블록")));
+      }
+    }
+    assert.throws(() => applyTaskFlowPatches("Original", [{ operation: "append_section", heading: "Code", markdown: "~~~text\ncode\n~~~" }]), /code fences/);
+  });
+
+  it("collects complete multi-block repair responses and rejects max_tokens on both owned calls", async (t) => {
+    const content = { title: "Tool notes", metaDescription: "Notes", bodyMd: "~~~html\n</body>\n~~~\n\nAfter." };
+    let stop: string | null = "end_turn";
+    let text = `<title>${content.title}</title><meta>${content.metaDescription}</meta><body>${content.bodyMd}</body>`;
+    t.mock.method(anthropic().messages, "stream", () => ({ finalMessage: async () => ({
+      stop_reason: stop,
+      content: [{ type: "text", text: text.slice(0, 3) }, { type: "thinking" }, { type: "text", text: text.slice(3) }],
+    }) }));
+    const args = { content, findings: [], strategies: [], evidenceBundle: emptyEvidence };
+    assert.deepEqual(await defaultContentRepairDependencies.rewrite(args), content);
+    stop = "max_tokens";
+    await assert.rejects(defaultContentRepairDependencies.rewrite(args), /max_tokens/);
+    text = '<patches>[{"operation":"append_section","heading":"Next","markdown":"Check the result."}]</patches>';
+    await assert.rejects(defaultContentRepairDependencies.patchTaskFlow!(args), /max_tokens/);
+    stop = "end_turn";
+    assert.equal((await defaultContentRepairDependencies.patchTaskFlow!(args))[0].heading, "Next");
+    for (const reason of ["refusal", "tool_use", "pause_turn", null]) {
+      stop = reason;
+      await assert.rejects(defaultContentRepairDependencies.rewrite(args), /Incomplete model response/);
+      await assert.rejects(defaultContentRepairDependencies.patchTaskFlow!(args), /Incomplete model response/);
+    }
+  });
+
+  it("rejects missing, empty, duplicate, or malformed meta rather than erasing the existing meta", async (t) => {
+    const content = { title: "Tool notes", metaDescription: "Keep this description.", bodyMd: "Original." };
+    let meta = "";
+    t.mock.method(anthropic().messages, "stream", () => ({ finalMessage: async () => ({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: `<title>Tool notes</title>${meta}<body>Changed.</body>` }],
+    }) }));
+    for (const value of ["", "<meta></meta>", "<meta>unfinished", "<meta>bad</met>", "<meta>first</meta><meta>second</meta>"]) {
+      meta = value;
+      await assert.rejects(defaultContentRepairDependencies.rewrite({ content, findings: [], strategies: [], evidenceBundle: emptyEvidence }), /missing or malformed title\/meta\/body/);
+      assert.equal(content.metaDescription, "Keep this description.");
+    }
+  });
+
+  for (const call of ["rewrite", "patchTaskFlow"] as const) {
+    it(`keeps ${call} response parsing inside the deadline`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.mock.method(anthropic().messages, "stream", () => ({ finalMessage: async () => ({
+        stop_reason: "end_turn",
+        get content() {
+          t.mock.timers.tick(600_000);
+          return [{ type: "text", text: call === "rewrite"
+            ? "<title>Tool notes</title><meta>Notes</meta><body>Changed.</body>"
+            : '<patches>[{"operation":"append_section","heading":"Next","markdown":"Check."}]</patches>' }];
+        },
+      }) }));
+      await assert.rejects(defaultContentRepairDependencies[call]!({
+        content: { title: "Tool notes", metaDescription: "Notes", bodyMd: "Original." },
+        findings: [], strategies: [], evidenceBundle: emptyEvidence,
+      }), { name: "TimeoutError" });
+    });
+
+    for (const interruption of ["deadline", "cancel"]) {
+      it(`rejects ${call} ${interruption} even when finalMessage ignores abort`, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const parent = new AbortController();
+        let signal!: AbortSignal;
+        let finish!: (value: unknown) => void;
+        let returned = false;
+        t.mock.method(anthropic().messages, "stream", (_params: unknown, options: { signal: AbortSignal; maxRetries: number }) => {
+          assert.equal(options.maxRetries, 0);
+          assert.notEqual(options.signal, parent.signal);
+          signal = options.signal;
+          return { finalMessage: () => new Promise((resolve) => { finish = resolve; }) };
+        });
+        const args = { content: { title: "Tool notes", metaDescription: "Notes", bodyMd: "Original." }, findings: [], strategies: [], evidenceBundle: emptyEvidence, signal: parent.signal };
+        const pending = defaultContentRepairDependencies[call]!(args).then(() => { returned = true; });
+        const rejected = assert.rejects(pending, { name: interruption === "deadline" ? "TimeoutError" : "AbortError" });
+        if (interruption === "deadline") t.mock.timers.tick(600_000);
+        else parent.abort();
+        await rejected;
+        assert.equal(signal.aborted, true);
+        finish({ stop_reason: "end_turn", content: [{ type: "text", text: call === "rewrite"
+          ? "<title>Tool notes</title><meta>Notes</meta><body>Changed.</body>"
+          : '<patches>[{"operation":"append_section","heading":"Next","markdown":"Check."}]</patches>' }] });
+        await nextTurn();
+        assert.equal(returned, false);
+      });
+    }
+  }
+
+  it("never converts patch cancellation or timeout into an unchanged repair receipt", async () => {
+    for (const name of ["AbortError", "TimeoutError"]) {
+      const error = new DOMException("interrupted patch", name);
+      await assert.rejects(runContentRepair(input({ title: "VS Code 오류 해결", metaDescription: "", bodyMd: "원인을 확인합니다." }), {
+        rewrite: async () => { throw new Error("unexpected rewrite"); },
+        patchTaskFlow: async () => { throw error; },
+      }), (actual) => actual === error);
+    }
+  });
+
+  it("rechecks caller cancellation after evidence fetch and injected rewrite/patch calls", async () => {
+    for (const stage of ["fetch", "rewrite", "patch"]) {
+      const parent = new AbortController();
+      const content = stage === "fetch"
+        ? { title: "Gemini 무료 vs 유료 플랜 비교", metaDescription: "", bodyMd: "| 항목 | 무료 | 유료 |\n|---|---|---|\n| 대상 | 개인 | 업무 |" }
+        : stage === "patch"
+          ? { title: "VS Code 오류 해결", metaDescription: "", bodyMd: "원인을 확인합니다." }
+          : { title: "도구 실행 조건", metaDescription: "", bodyMd: "대부분의 환경에서 실행됩니다." };
+      await assert.rejects(runContentRepair({ ...input(content), signal: parent.signal }, {
+        rewrite: async ({ content }) => { assert.equal(stage, "rewrite"); parent.abort(); return content; },
+        patchTaskFlow: async () => { assert.equal(stage, "patch"); parent.abort(); return []; },
+        fetchEvidence: async () => { assert.equal(stage, "fetch"); parent.abort(); return { entries: [], errors: ["fresh failure"] }; },
+      }), { name: "AbortError" });
+    }
   });
 
   it("preserves supported links, code, tables, headings, and facts", () => {

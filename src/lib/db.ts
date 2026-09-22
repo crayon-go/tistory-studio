@@ -319,6 +319,7 @@ export function migrateDatabase(d: Database.Database) {
   runDraftHandoffMigration(d);
   runItemClearedMigration(d);
   runHarvestExperimentMigration(d);
+  runDeletedRemoteEffectsMigration(d);
 }
 
 const STAGE2_MIGRATION_ID = "001_stage2_content_integrity";
@@ -851,6 +852,39 @@ function runHarvestExperimentMigration(d: Database.Database) {
     d.prepare(
       "INSERT INTO schema_migrations (id, applied_at) VALUES (?, datetime('now'))"
     ).run(HARVEST_MIGRATION_ID);
+  })();
+}
+
+function runDeletedRemoteEffectsMigration(d: Database.Database) {
+  const migration = "013_deleted_remote_effects";
+  if (d.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(migration)) return;
+  d.transaction(() => {
+    d.exec(`CREATE TABLE deleted_remote_effects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      entity_id INTEGER NOT NULL,
+      evidence TEXT NOT NULL,
+      deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(kind, entity_id, evidence)
+    )`);
+    // No foreign keys: ordinary cleanup must not erase the evidence used to
+    // reject a backup that predates a cancellation, resolution, or deletion.
+    const records = [
+      { table: "posts", when: "1", columns: ["draft_id", "tistory_url", "scheduled_at", "published_at", "cancelled_at", "created_at", "scheduled_verified", "schedule_verification_detail"] },
+      { table: "publish_job_items", when: "OLD.status IN ('submitting','uncertain','scheduled') OR OLD.post_id IS NOT NULL OR OLD.resolution_outcome IS NOT NULL OR OLD.handoff_at IS NOT NULL", columns: ["job_id", "draft_id", "topic_id", "mode", "title", "scheduled_at", "status", "post_id", "tistory_url", "handoff_at", "resolution_outcome", "resolution_note", "resolved_at", "created_at"] },
+      { table: "drafts", when: "OLD.tistory_draft_sequence IS NOT NULL", columns: ["topic_id", "tistory_draft_sequence"] },
+      { table: "topics", when: "OLD.has_post_history != 0", columns: ["has_post_history", "created_at"] },
+      { table: "rewrite_apply_attempts", when: "OLD.state IN ('submitting','uncertain','applied','confirmed_absent') OR OLD.submission_token IS NOT NULL OR OLD.resolution_outcome IS NOT NULL", columns: ["page", "post_id", "suggestion_revision", "suggested_title", "state", "submission_token", "submission_started_at", "apply_result", "applied_at", "resolution_outcome", "resolution_note", "resolved_at", "created_at"] },
+    ];
+    for (const record of records) {
+      const fields = record.columns.map(column => `'${column}', OLD.${column}`).join(", ");
+      d.exec(`CREATE TRIGGER archive_deleted_${record.table} BEFORE DELETE ON ${record.table}
+        WHEN ${record.when} BEGIN
+          INSERT OR IGNORE INTO deleted_remote_effects (kind, entity_id, evidence)
+          VALUES ('${record.table}', OLD.id, json_object(${fields}));
+        END`);
+    }
+    d.prepare("INSERT INTO schema_migrations (id, applied_at) VALUES (?, datetime('now'))").run(migration);
   })();
 }
 

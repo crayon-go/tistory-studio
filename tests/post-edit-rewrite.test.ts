@@ -1,18 +1,100 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   countBodyImages,
   postIdFromUrl,
+  rewritePostIdFromUrl,
   replaceIntroParagraph,
   editSafetyViolations,
   stripLeadingBlockquotes,
 } from "../src/lib/post-edit-rewrite";
+import { fetchPostTitleIntro } from "../src/lib/post-fetch";
+
+describe("rewrite target ownership", () => {
+  const previousBlogUrl = process.env.TISTORY_BLOG_URL;
+  beforeEach(() => { process.env.TISTORY_BLOG_URL = "https://blog.example.test"; });
+  afterEach(() => {
+    if (previousBlogUrl === undefined) delete process.env.TISTORY_BLOG_URL;
+    else process.env.TISTORY_BLOG_URL = previousBlogUrl;
+  });
+
+  it("accepts configured article URLs, including mobile, query and hash forms", () => {
+    for (const path of ["/123", "/m/123", "/123?q=1#intro"]) {
+      assert.equal(rewritePostIdFromUrl(`https://blog.example.test${path}`), 123);
+    }
+    assert.equal(rewritePostIdFromUrl("https://blog.example.test/9007199254740991"), Number.MAX_SAFE_INTEGER);
+    process.env.TISTORY_BLOG_URL = "http://localhost:4321/";
+    assert.equal(rewritePostIdFromUrl("http://localhost:4321/123"), 123);
+    assert.equal(rewritePostIdFromUrl("http://localhost:4322/123"), null);
+  });
+
+  for (const url of [
+    "https://foreign.example.test/123",
+    "https://blog.example.test.foreign.example.test/123",
+    "https://blog.example.test@foreign.example.test/123",
+    "https://foreign.example.test@blog.example.test/123",
+    "http://blog.example.test/123",
+    "ftp://blog.example.test/123",
+    "https://blog.example.test:444/123",
+    "https://blog.example.test/123/extra",
+    "https://blog.example.test/category/123",
+    "https://blog.example.test/123abc",
+    "https://blog.example.test/123/",
+    "https://blog.example.test/0",
+    "https://blog.example.test/-1",
+    "https://blog.example.test/01",
+    "https://blog.example.test/1.5",
+    "https://blog.example.test/9007199254740992",
+    "https://blog.example.test/?next=/123",
+    "https://blog.example.test/#/123",
+    "https://blog.example.test/%31%32%33",
+    "/123",
+    "not a URL",
+  ]) {
+    it(`rejects ${url}`, () => assert.equal(rewritePostIdFromUrl(url), null));
+  }
+
+  it("fails closed when configuration is missing or invalid", () => {
+    for (const configured of ["", "not a URL", "ftp://blog.example.test", "https://user@blog.example.test"]) {
+      process.env.TISTORY_BLOG_URL = configured;
+      assert.equal(rewritePostIdFromUrl("https://blog.example.test/123"), null);
+    }
+  });
+
+  it("rejects foreign pages before fetching", async (t) => {
+    const fetchMock = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected fetch"); });
+    await assert.rejects(fetchPostTitleIntro("https://foreign.example.test/123"), /configured TISTORY_BLOG_URL/);
+    assert.equal(fetchMock.mock.callCount(), 0);
+  });
+
+  for (const destination of ["https://foreign.example.test/123", "http://127.0.0.1/123", "http://169.254.169.254/123", "http://[::1]/123", "/m/123"]) {
+    it(`does not follow a suggestion-page redirect to ${destination}`, async (t) => {
+      const fetchMock = t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
+        assert.equal(url, "https://blog.example.test/123");
+        assert.equal(init?.redirect, "manual");
+        return new Response(null, { status: 302, headers: { Location: destination } });
+      });
+      await assert.rejects(fetchPostTitleIntro("https://blog.example.test/123"), /HTTP 302/);
+      assert.equal(fetchMock.mock.callCount(), 1);
+    });
+  }
+
+  it("extracts a configured page from a local HTML fixture without network access", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => new Response(
+      '<meta property="og:title" content="Fixture title"><meta property="og:description" content="Fixture intro">'
+    ));
+    assert.deepEqual(await fetchPostTitleIntro("https://blog.example.test/123"), {
+      title: "Fixture title", intro: "Fixture intro",
+    });
+  });
+});
 
 describe("postIdFromUrl", () => {
   it("extracts numeric post id", () => {
     assert.equal(postIdFromUrl("https://example.tistory.com/224"), 224);
     assert.equal(postIdFromUrl("https://example.tistory.com/m/248"), 248);
     assert.equal(postIdFromUrl("https://example.tistory.com/248?foo=1"), 248);
+    assert.equal(postIdFromUrl("https://foreign.example.test/category/123"), 123);
   });
   it("returns null when no id", () => {
     assert.equal(postIdFromUrl("https://example.tistory.com/category/일상"), null);

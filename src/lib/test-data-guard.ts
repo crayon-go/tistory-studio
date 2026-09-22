@@ -66,3 +66,13 @@ export function assertTestDataDir(dataDir: string): void {
     fail(`path validation failed (${(error as NodeJS.ErrnoException).code ?? "unresolvable path"})`);
   }
 }
+
+export function assertTestBackupDir(backupDir: string, dataDir: string): void {
+  if (process.env.NODE_ENV !== "test" && process.env.NODE_TEST_CONTEXT === undefined) return;
+  assertTestDataDir(dataDir);
+  const root = canonicalPath(dataDir);
+  const candidate = canonicalPath(backupDir);
+  if (candidate === root || !within(root, candidate)) {
+    throw new Error("Unsafe test backup directory: backups must be inside the current test data directory.");
+  }
+}
