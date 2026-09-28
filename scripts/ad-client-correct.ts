@@ -7,13 +7,15 @@ import { db, closeDb, getAdsenseConfig, dataDir } from "../src/lib/db";
 import { blogUrl } from "../src/lib/blog-url";
 import { enqueueJob, claimJob, heartbeatJob, completeJob, failJob, type ClaimedJob } from "../src/lib/jobs";
 import { correctPublishedPost, AdClientBrowserError } from "../src/lib/ad-client-browser";
-import { correctAdClient, extractPublishedBody, SOURCE_AD_CLIENT, TARGET_AD_CLIENT, AD_SLOT } from "../src/lib/ad-client-correction";
+import { correctAdClient, extractPublishedBody, repairRenderedAltQuotes, SOURCE_AD_CLIENT, TARGET_AD_CLIENT, AD_SLOT } from "../src/lib/ad-client-correction";
 
 function arg(name: string) { return process.argv.find(a => a.startsWith(`--${name}=`))?.slice(name.length + 3); }
 const runDir = path.resolve(arg("run") ?? "");
 const apply = process.argv.includes("--apply");
 const only = arg("post");
 const limit = Number(arg("limit") ?? 1);
+// Single-post repair for image alts whose quotes broke the public HTML (and so the scan).
+const repairImageAlt = process.argv.includes("--repair-image-alt");
 const controller = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => controller.abort(signal));
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -40,7 +42,7 @@ async function publicPost(url: string) {
   const response = await fetch(url, { redirect: "error", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), cache: "no-store" });
   if (!response.ok) throw new Error(`Public HTTP ${response.status}`);
   const html = await response.text();
-  const body = extractPublishedBody(html);
+  const body = extractPublishedBody(repairImageAlt ? repairRenderedAltQuotes(html) : html);
   const title = decode(html.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? "").trim();
   if (!title) throw new Error("Public title unavailable");
   return { html, body, title };
@@ -48,6 +50,7 @@ async function publicPost(url: string) {
 
 async function main() {
   if (!arg("run") || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error("Use --run=<scan directory> [--post=603] [--limit=1] [--apply]");
+  if (repairImageAlt && !only) throw new Error("--repair-image-alt requires --post");
   if (!runDir.startsWith(`${path.join(dataDir(), "ad-client-corrections")}${path.sep}`)) throw new Error("Unexpected archive directory");
   const manifest = JSON.parse(fs.readFileSync(path.join(runDir, "manifest.json"), "utf8")) as {
     blog: string; sourceClient: string; targetClient: string; slot: string;
@@ -59,7 +62,7 @@ async function main() {
     const config = getAdsenseConfig();
     if (config?.clientId !== TARGET_AD_CLIENT || config.slotId !== AD_SLOT) throw new Error("Configured AdSense pair changed");
   }
-  const selected = manifest.pages.filter(p => (p.replacements ?? 0) > 0 && (!only || new URL(p.url).pathname === `/${only}`));
+  const selected = manifest.pages.filter(p => ((p.replacements ?? 0) > 0 || (repairImageAlt && p.error)) && (!only || new URL(p.url).pathname === `/${only}`));
   if (!selected.length) throw new Error("No matching correction targets");
   const resultsDir = path.join(runDir, "results");
   fs.mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
@@ -113,7 +116,7 @@ async function main() {
     const before = await publicPost(target.url);
     const plan = correctAdClient(before.body);
     if (!plan.ok) throw new Error(`Post ${postId}: ${plan.error}`);
-    if (!plan.replacements) {
+    if (!plan.replacements && !repairImageAlt) {
       if (plan.alreadyCorrect < (target.replacements ?? 0)) throw new Error(`Post ${postId}: target ads disappeared`);
       save(journalPath, { postId, url: target.url, state: "verified", reason: "already-correct", checkedAt: new Date().toISOString() });
       console.log(`${postId}: already correct`);
@@ -147,7 +150,7 @@ async function main() {
       save(path.join(resultsDir, `${attempt}.public-before.json`), before);
       save(journalPath, journal);
       const outcome = await correctPublishedPost({
-        postId, expectedTitle: before.title, headful: !process.argv.includes("--headless"), signal: active.signal,
+        postId, expectedTitle: before.title, headful: !process.argv.includes("--headless"), signal: active.signal, repairImageAlt,
         diagnosticsDir: resultsDir,
         onProgress: (message, percent) => console.log(`${postId} ${percent}% ${message}`),
         beforeWrite: async snapshot => {

@@ -6,6 +6,8 @@ import {
   TARGET_AD_CLIENT,
   correctAdClient,
   extractPublishedBody,
+  repairImageAltQuotes,
+  repairRenderedAltQuotes,
   verifyAdClientCorrection,
 } from "../src/lib/ad-client-correction";
 
@@ -226,5 +228,29 @@ describe("extractPublishedBody", () => {
       '<div class="contents_style"><!-- </div>',
       '<script>const fake = \'<div class="contents_style"></div>\';</script>',
     ]) assert.throws(() => extractPublishedBody(document), SyntaxError, document);
+  });
+});
+
+describe("image alt quote repair", () => {
+  const placeholder = (alt: string) =>
+    `<p>[##_Image|kage@abc/img.jpg|CDM|1.3|{"originWidth":"1536","filename":"main.jpg","alt":${JSON.stringify(alt)}}_##]</p>`;
+  const rendered = (alt: string) =>
+    `<figure><span><img src="x.jpg" onerror="this.src='y.png';" alt="${alt}" loading="lazy" width="1536"/></span></figure>`;
+
+  it("strips quotes from the placeholder alt and nothing else", () => {
+    const source = `<p>intro</p>\n${placeholder('"port already in use" 뜰 때 대표 이미지')}\n${placeholder("정상 설명")}`;
+    const result = repairImageAltQuotes(source);
+    assert.equal(result.repaired, 1);
+    assert.equal(result.html, `<p>intro</p>\n${placeholder("port already in use 뜰 때 대표 이미지")}\n${placeholder("정상 설명")}`);
+    assert.deepEqual(repairImageAltQuotes(result.html), { html: result.html, repaired: 0 });
+  });
+
+  it("repairs the broken public render to what the repaired placeholder renders", () => {
+    const broken = rendered('"port already in use" 뜰 때 대표 이미지');
+    assert.equal(repairRenderedAltQuotes(broken), rendered("port already in use 뜰 때 대표 이미지"));
+    assert.throws(() => extractPublishedBody(`<div class="contents_style">${broken}</div>`), SyntaxError);
+    assert.doesNotThrow(() => extractPublishedBody(`<div class="contents_style">${repairRenderedAltQuotes(broken)}</div>`));
+    const clean = rendered("정상  설명");
+    assert.equal(repairRenderedAltQuotes(clean), clean);
   });
 });

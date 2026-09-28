@@ -176,6 +176,13 @@ describe("tistory-publish pure logic", () => {
       assert.equal(withImageAlt(legacy, "alt 텍스트"), legacy);
     });
 
+    it("strips quotes and angle brackets that Tistory renders unescaped into alt", () => {
+      const ph = '[##_Image|kage@abc/def.jpg|CDM|1.3|{}_##]';
+      const out = withImageAlt(ph, '"port already in use" 뜰 때 <b>순서</b>');
+      assert.match(out, /"alt":"port already in use 뜰 때 b순서\/b"/);
+      assert.equal(withImageAlt(ph, '""'), ph);
+    });
+
     it("does not overwrite an existing alt", () => {
       const ph = '[##_Image|kage@abc/def.jpg|CDM|1.3|{"alt":"기존 설명"}_##]';
       const out = withImageAlt(ph, "새 설명");

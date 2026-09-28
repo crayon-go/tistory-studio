@@ -24,6 +24,12 @@ export function escapeXml(s: string): string {
 // HTML escape — escapeXml과 동일하지만 의도 명확히 하려고 alias.
 export const escapeHtml = escapeXml;
 
+// 티스토리는 이미지 플레이스홀더의 alt를 escape 없이 alt="..."에 넣는다.
+// 따옴표·꺾쇠가 남아 있으면 공개 HTML의 img 태그가 깨지므로 미리 뺀다.
+export function sanitizeImageAlt(text: string): string {
+  return text.replace(/["<>]/g, "").replace(/\s+/g, " ").trim();
+}
+
 // 문자열 길이 자르기 + ellipsis
 export function truncate(s: string, n: number): string {
   if (s.length <= n) return s;

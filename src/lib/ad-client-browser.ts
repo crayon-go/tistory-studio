@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { Browser, Page, Response } from "playwright";
-import { correctAdClient } from "./ad-client-correction";
+import { correctAdClient, repairImageAltQuotes } from "./ad-client-correction";
 import { blogUrl } from "./blog-url";
 
 export interface AdClientEditorState {
@@ -38,6 +38,8 @@ export interface CorrectPublishedPostParams {
   onRequestDispatch?: () => void;
   onProgress?: (label: string, pct: number) => void;
   diagnosticsDir?: string;
+  // Also strip quotes from image placeholder alts that break the public img tag.
+  repairImageAlt?: boolean;
 }
 
 export interface CorrectPublishedPostResult {
@@ -74,6 +76,7 @@ export function planAdClientCorrection(
   postId: number,
   editorUrl: string,
   expectedTitle?: string,
+  options: { repairImageAlt?: boolean } = {},
 ): AdClientEditorSnapshot {
   if (!Number.isSafeInteger(postId) || postId <= 0) throw new Error("Invalid post ID.");
   const url = new URL(editorUrl);
@@ -85,7 +88,9 @@ export function planAdClientCorrection(
   }
   if (!state.body.trim()) throw new Error("Empty canonical editor body.");
   if (state.tags.pending !== "") throw new Error("Uncommitted tag input; refusing to save.");
-  const correction = correctAdClient(state.body);
+  const repair = options.repairImageAlt ? repairImageAltQuotes(state.body) : null;
+  if (repair && !repair.repaired) throw new Error("No image alt needed repair.");
+  const correction = correctAdClient(repair?.html ?? state.body);
   if (!correction.ok) throw new Error("Canonical editor body failed correction validation.");
   return {
     postId, editorUrl, title: state.title,
@@ -108,6 +113,24 @@ export function assertAdClientReadback(
       state.category.text !== snapshot.category.text || state.category.value !== snapshot.category.value) {
     throw new Error("Exact editor body or metadata readback mismatch.");
   }
+}
+
+/**
+ * Basic-mode posts lose `<ins>` ads when the editor converts them to HTML mode, but the
+ * loaded source still has them. The write replaces the whole editor body with the corrected
+ * source, so a lossy conversion is tolerated only when it was an explicit switch and removed
+ * ads rather than adding them. Without a switch both views must agree exactly.
+ */
+export function assertModeConversionSafe(
+  converted: AdClientEditorSnapshot,
+  source: AdClientEditorSnapshot,
+  switched: boolean,
+): void {
+  if (!switched) {
+    if (converted.replacements !== source.replacements) throw new Error("Mode conversion changed the target advertisement count.");
+    return;
+  }
+  if (converted.replacements > source.replacements) throw new Error("Mode conversion added target advertisements.");
 }
 
 /** Only the explicit HTML-mode warning, and only during that action, may be accepted. */
@@ -300,7 +323,8 @@ export async function correctPublishedPost(params: CorrectPublishedPostParams): 
       return source.value;
     });
     step = "read-canonical-body";
-    if (!(await page.locator(".CodeMirror:visible").count())) {
+    const switched = !(await page.locator(".CodeMirror:visible").count());
+    if (switched) {
       await page.locator("#editor-mode-layer-btn-open").click();
       await guard();
       switching = true;
@@ -312,18 +336,20 @@ export async function correctPublishedPost(params: CorrectPublishedPostParams): 
     await guard();
     const original = await readEditor(page);
     const baseline = planAdClientCorrection(original, params.postId, editorUrl, params.expectedTitle);
-    const snapshot = planAdClientCorrection({ ...original, body: canonicalOriginal }, params.postId, editorUrl, params.expectedTitle);
-    if (baseline.replacements !== snapshot.replacements) throw new Error("Mode conversion changed the target advertisement count.");
+    const snapshot = planAdClientCorrection({ ...original, body: canonicalOriginal }, params.postId, editorUrl, params.expectedTitle,
+      { repairImageAlt: params.repairImageAlt });
+    assertModeConversionSafe(baseline, snapshot, switched);
     // Require unchanged canonical content across a quiet interval, not just a populated editor.
     await page.waitForTimeout(1_000);
     await guard();
     assertAdClientReadback(await readEditor(page), baseline, "before");
     const result = (saveResult: CorrectPublishedPostResult["saveResult"]): CorrectPublishedPostResult => ({
-      changed: snapshot.replacements > 0, replacements: snapshot.replacements,
+      changed: snapshot.bodyAfter !== snapshot.bodyBefore, replacements: snapshot.replacements,
       bodyHashBefore: snapshot.bodyHashBefore, bodyHashAfter: snapshot.bodyHashAfter,
       submissionStarted, saveResult, submissionResponse: { ...submissionResponse },
     });
-    if (!snapshot.replacements) return result("not-submitted");
+    // An alt-only repair has zero ad replacements but still a body delta.
+    if (snapshot.bodyAfter === snapshot.bodyBefore) return result("not-submitted");
 
     step = "backup-before-write";
     params.onProgress?.("Backing up exact editor body and metadata before writing", 35);

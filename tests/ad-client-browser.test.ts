@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   assertAdClientReadback,
+  assertModeConversionSafe,
   assertPublicCurrentSettings,
   isAllowedHtmlModeDialog,
   isMatchingPostRequest,
@@ -67,6 +68,25 @@ test("exact readback rejects any body or metadata drift before and after injecti
     { category: { ...original.category, text: "Other category" } },
     { category: { ...original.category, value: "18" } },
   ]) assert.throws(() => assertAdClientReadback({ ...corrected, ...drift }, plan, "after"));
+});
+
+test("basic-mode conversion may drop ads only during an explicit switch, never add them", () => {
+  const source = planAdClientCorrection(original, 42, editorUrl);
+  const stripped = planAdClientCorrection({ ...original, body: " <p>Keep all whitespace</p>\n" }, 42, editorUrl);
+  assert.doesNotThrow(() => assertModeConversionSafe(stripped, source, true));
+  assert.throws(() => assertModeConversionSafe(stripped, source, false), /changed the target advertisement count/);
+  assert.doesNotThrow(() => assertModeConversionSafe(source, source, false));
+  assert.throws(() => assertModeConversionSafe(source, stripped, true), /added target advertisements/);
+});
+
+test("alt repair plan keeps the exact source as backup and changes only alt and ad client", () => {
+  const image = (alt: string) => `<p>[##_Image|kage@a.jpg|CDM|1.3|{"alt":${JSON.stringify(alt)}}_##]</p>`;
+  const state = { ...original, body: image('"quoted" 설명') + original.body };
+  const plan = planAdClientCorrection(state, 42, editorUrl, undefined, { repairImageAlt: true });
+  assert.equal(plan.bodyBefore, state.body);
+  assert.equal(plan.bodyAfter, image("quoted 설명") + original.body.replace(SOURCE_AD_CLIENT, TARGET_AD_CLIENT));
+  assert.equal(plan.replacements, 1);
+  assert.throws(() => planAdClientCorrection(original, 42, editorUrl, undefined, { repairImageAlt: true }), /No image alt/);
 });
 
 test("only scoped Korean HTML mode confirmations are allowed, never restore prompts", () => {

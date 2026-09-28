@@ -1,3 +1,4 @@
+import { sanitizeImageAlt } from "./utils";
 export const SOURCE_AD_CLIENT = "ca-pub-9527582522912841";
 export const TARGET_AD_CLIENT = "ca-pub-7394067648690237";
 export const AD_SLOT = "6259128452";
@@ -180,6 +181,30 @@ export function correctAdClient(html: string): AdClientCorrectionReport {
     if (!(error instanceof SyntaxError)) throw error;
     return { ok: false, html, replacements: 0, alreadyCorrect: 0, error: error.message };
   }
+}
+
+/**
+ * Editor-source repair for image placeholders whose JSON alt holds quotes or angle brackets.
+ * Tistory renders that alt unescaped, which breaks the public img tag. Only the alt value changes.
+ */
+export function repairImageAltQuotes(source: string): { html: string; repaired: number } {
+  let repaired = 0;
+  const html = source.replace(/(\[##_Image\|[^\]]*?\|)(\{[^\]]*?\})(_##\])/g, (whole, head: string, json: string, tail: string) => {
+    let alt: unknown;
+    try { alt = (JSON.parse(json) as { alt?: unknown }).alt; } catch { return whole; }
+    if (typeof alt !== "string" || sanitizeImageAlt(alt) === alt) return whole;
+    const from = `"alt":${JSON.stringify(alt)}`;
+    if (json.split(from).length !== 2) throw new SyntaxError("Ambiguous image alt in placeholder");
+    repaired++;
+    return head + json.replace(from, `"alt":${JSON.stringify(sanitizeImageAlt(alt))}`) + tail;
+  });
+  return { html, repaired };
+}
+
+/** Public-side counterpart: the alt Tistory renders from a repaired placeholder, applied to the broken render. */
+export function repairRenderedAltQuotes(document: string): string {
+  return document.replace(/(<img\b[^<>]*?\salt=")((?:(?!" loading=")[^<>])*)(" loading=")/g,
+    (whole, head: string, alt: string, tail: string) => alt.includes('"') ? head + sanitizeImageAlt(alt) + tail : whole);
 }
 
 /** Exact delta verification: no whitespace, markup, or unrelated ID normalization. */

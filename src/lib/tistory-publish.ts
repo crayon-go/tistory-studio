@@ -11,6 +11,7 @@ import fs from "node:fs";
 import { type Browser, type BrowserContext, type Page } from "playwright";
 import { dataDir } from "./db";
 import { blogUrl } from "./blog-url";
+import { sanitizeImageAlt } from "./utils";
 import { insertArticleImages, withBodyImageSlots, type BodyImageSlot } from "./article-layout";
 import { launchStealth, newStealthPage, humanType, humanPause, detectCaptcha } from "./browser-stealth";
 import {
@@ -1051,12 +1052,13 @@ async function extractImagePlaceholders(page: Page): Promise<string[]> {
 // 옵션에 alt를 넣으면 발행 시 <img alt="...">로 렌더된다 (이미지 검색·접근성).
 // JSON 옵션 세그먼트가 없거나 파싱 불가하면 원본을 그대로 반환한다 (발행 안전 우선).
 export function withImageAlt(placeholder: string, alt: string | null | undefined): string {
-  if (!alt || !alt.trim()) return placeholder;
+  const safeAlt = alt ? sanitizeImageAlt(alt) : "";
+  if (!safeAlt) return placeholder;
   const m = placeholder.match(/^(\[##_Image\|.+\|)(\{[\s\S]*\})(_##\])$/);
   if (!m) return placeholder;
   try {
     const opts = JSON.parse(m[2]) as Record<string, unknown>;
-    if (!opts.alt) opts.alt = alt.trim().slice(0, 120);
+    if (!opts.alt) opts.alt = safeAlt.slice(0, 120);
     return m[1] + JSON.stringify(opts) + m[3];
   } catch {
     return placeholder;
