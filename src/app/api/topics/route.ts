@@ -38,7 +38,16 @@ export async function GET() {
                    ) OR EXISTS (
                      SELECT 1 FROM rewrite_apply_attempts ra JOIN posts p ON p.tistory_url = ra.page
                        WHERE p.draft_id = d.id AND ra.state IN ('prepared', 'submitting', 'uncertain')
-                   ) THEN 1 ELSE 0 END as publish_in_flight
+                   ) THEN 1 ELSE 0 END as publish_in_flight,
+              -- 자동 진행이 멈춘 이유: 마지막 초안 작업의 실패 사유 또는 발행대기 전환 차단 사유.
+              CASE WHEN t.status IN ('queued', 'review') THEN (
+                SELECT CASE WHEN j.status = 'succeeded' THEN json_extract(j.result, '$.readyBlocked')
+                            ELSE COALESCE(j.error, '초안 생성이 취소되었습니다.') END
+                  FROM jobs j
+                 WHERE j.queue_version = 1 AND j.type = 'draft' AND j.idempotency_key = 'draft:' || t.id
+                   AND j.status IN ('succeeded', 'failed', 'cancelled')
+                 ORDER BY j.id DESC LIMIT 1
+              ) END as pipeline_issue
        FROM topics t
        LEFT JOIN drafts d ON d.topic_id = t.id
        ORDER BY

@@ -14,12 +14,23 @@ import {
   associateBodyImageAlts,
   submitDraftSave,
   submitScheduledPost,
+  isAutosaveRestorePrompt,
   type UploadParams,
 } from "../src/lib/tistory-publish";
 
 // 발행 경로 중 브라우저 없이 검증 가능한 순수 로직.
 // (셀렉터·브라우저 흐름은 scripts/tistory-inspect.ts 라이브 검증으로 커버)
 describe("tistory-publish pure logic", () => {
+  describe("isAutosaveRestorePrompt", () => {
+    it("recognizes only the autosave restore confirm", () => {
+      const restore = "2026. 10. 1. 11:41에 저장된 글이 있습니다.\n이어서 작성하시겠습니까?";
+      assert.equal(isAutosaveRestorePrompt("confirm", restore), true);
+      assert.equal(isAutosaveRestorePrompt("alert", restore), false);
+      assert.equal(isAutosaveRestorePrompt("confirm", "발행하시겠습니까?"), false);
+      assert.equal(isAutosaveRestorePrompt("beforeunload", ""), false);
+    });
+  });
+
   describe("insertImageAfterSummary", () => {
     const placeholder = "[##_Image|kage@abc/def.jpg|CDM|1.3|{}_##]";
 

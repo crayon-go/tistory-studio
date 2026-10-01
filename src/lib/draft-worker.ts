@@ -24,6 +24,7 @@ import { repairDraft as runDraftRepair, type DraftRepairOutcome } from "./draft-
 import { reviewDraft as runDraftEditorialReview, type DraftEditorialOutcome } from "./draft-editorial";
 import { EDITORIAL_RUBRIC_VERSION } from "./editorial-policy";
 import { isTopicExpired } from "./topic-suggestion-policy";
+import { promoteDraftToReady, type DraftReadyResult } from "./draft-ready";
 
 const MAX_TOKENS = 24_000;
 const TOKEN_PER_CHAR = 1.2;
@@ -121,6 +122,8 @@ export interface DraftWorkerDependencies {
     leaseToken: string;
     progress: JobHandlerContext["progress"];
   }) => Promise<DraftEditorialOutcome>;
+  /** 생성이 끝난 글을 발행대기로 올린다. 없으면 review에 남는다. */
+  promoteToReady?: (draftId: number) => Promise<DraftReadyResult>;
 }
 
 export const defaultDraftWorkerDependencies: DraftWorkerDependencies = {
@@ -131,6 +134,7 @@ export const defaultDraftWorkerDependencies: DraftWorkerDependencies = {
     runDraftRepair({ draftId, expectedRevision, regenerateImage: false }, undefined, { signal, assertActive }),
   editorialReview: ({ draftId, expectedRevision, signal, jobId, leaseToken, progress }) =>
     runDraftEditorialReview({ draftId, expectedRevision }, undefined, { signal, jobId, leaseToken, progress }),
+  promoteToReady: (draftId) => promoteDraftToReady(db(), draftId),
 };
 
 export function createDraftJobHandler(
@@ -144,7 +148,7 @@ export const draftJobHandler = createDraftJobHandler();
 async function handleDraftJob(
   context: JobHandlerContext,
   dependencies: DraftWorkerDependencies
-): Promise<{ draftId: number }> {
+): Promise<{ draftId: number; ready?: boolean; readyBlocked?: string }> {
   const payload = parsePayload(context.payload);
   const conn = db();
   const topic = conn
@@ -362,7 +366,14 @@ async function handleDraftJob(
 
     assertImageActive();
     transitionTopicStatus(conn, topic.id, "review");
-    return { draftId };
+    if (!dependencies.promoteToReady) return { draftId };
+    // 사람 검수 없이 발행대기까지 진행한다. 필수 항목이 빠진 글만 review에 남기고 사유를 결과에 남긴다.
+    try {
+      const promoted = await dependencies.promoteToReady(draftId);
+      return promoted.ok ? { draftId, ready: true } : { draftId, ready: false, readyBlocked: promoted.error };
+    } catch (error) {
+      return { draftId, ready: false, readyBlocked: `발행대기 전환 실패: ${errorMessage(error)}` };
+    }
   } catch (error) {
     // A reclaimed/cancelled job no longer owns topic recovery; the queue does.
     if (!context.heartbeat()) {
@@ -528,7 +539,7 @@ async function generateDraftWithClaude(
       evidenceBundle: factSheetEvidenceBundle(factSheet),
       collectionErrors: factSheet.errors,
       generatedAt,
-      modelId: DRAFT_MODEL_ID,
+      modelId: message.model || DRAFT_MODEL_ID,
     },
   };
 }

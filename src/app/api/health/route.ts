@@ -31,13 +31,14 @@ let cachedHealth: { value: HealthResponse; expiresAt: number } | null = null;
 
 const TIMEOUT = 5000;
 
-async function timed<T>(fn: () => Promise<T>): Promise<{ ok: true; value: T; ms: number } | { ok: false; err: string; ms: number }> {
+async function timed<T>(fn: () => Promise<T>): Promise<{ ok: true; value: T; ms: number } | { ok: false; err: string; status?: number; ms: number }> {
   const start = Date.now();
   try {
     const value = await fn();
     return { ok: true, value, ms: Date.now() - start };
   } catch (e) {
-    return { ok: false, err: e instanceof Error ? e.message : String(e), ms: Date.now() - start };
+    const status = e && typeof e === "object" && "status" in e && typeof e.status === "number" ? e.status : undefined;
+    return { ok: false, err: e instanceof Error ? e.message : String(e), status, ms: Date.now() - start };
   }
 }
 
@@ -56,14 +57,13 @@ async function checkBedrock(signal: AbortSignal): Promise<ServiceHealth> {
     return { id: "bedrock", label: "AWS Bedrock", status: "off", detail: "AWS_REGION 미설정" };
   }
   // API 키 인증이라 STS가 없음 — 최소 토큰(max_tokens:1) 호출로 키·모델 접근을 직접 검증.
-  // thinking은 명시적으로 끈다. Opus 5는 기본 ON이고 max_tokens가 추론+응답을 함께 캡하므로,
-  // 1토큰으로는 추론만 하다 잘려 키 검증에 불필요한 지연·비용이 붙는다.
-  // (effort는 지정하지 않는다 — thinking을 끈 상태에서 xhigh·max는 400)
+  // thinking을 disabled로 끄지 않는다 — Opus 5.5는 400("thinking.type.disabled is not supported")으로 거절한다
+  // (2026-09-25 실측). effort low면 "ping"에 추론 토큰 0으로 1초대에 끝난다.
   const result = await timed(() => runModelRequest((requestSignal) => anthropic().messages.create(
     {
       model: DRAFT_MODEL_ID,
       max_tokens: 1,
-      thinking: { type: "disabled" },
+      output_config: { effort: "low" },
       messages: [{ role: "user", content: "ping" }],
     },
     { timeout: TIMEOUT, signal: requestSignal, maxRetries: 0 }
@@ -89,21 +89,23 @@ async function checkBedrock(signal: AbortSignal): Promise<ServiceHealth> {
       latencyMs: result.ms,
     };
   }
-  if (
-    err.includes("401") ||
-    err.includes("403") ||
-    err.includes("unauthorized") ||
-    err.includes("forbidden") ||
-    err.includes("invalid") ||
-    err.includes("expired") ||
-    err.includes("token") ||
-    err.includes("credential")
-  ) {
+  // 키 판정은 HTTP 상태로만 한다. 본문 키워드("invalid", "token")로 추측하면
+  // 400 invalid_request_error(요청 파라미터 문제)까지 키 실패로 오진한다(2026-09-25 실측).
+  if (result.status === 401 || result.status === 403) {
     return {
       id: "bedrock",
       label: "AWS Bedrock (API 키)",
       status: "down",
       detail: "API 키 인증 실패 — .env.local의 AWS_BEARER_TOKEN_BEDROCK 값 확인 후 dev 서버 재시작",
+      latencyMs: result.ms,
+    };
+  }
+  if (result.status === 400) {
+    return {
+      id: "bedrock",
+      label: "AWS Bedrock (API 키)",
+      status: "down",
+      detail: `키는 유효하지만 모델이 요청을 거절함 — ${result.err.slice(0, 140)}`,
       latencyMs: result.ms,
     };
   }
@@ -113,15 +115,6 @@ async function checkBedrock(signal: AbortSignal): Promise<ServiceHealth> {
     status: "down",
     detail: result.err.slice(0, 120),
     latencyMs: result.ms,
-  };
-}
-
-function checkIndexing(): ServiceHealth {
-  return {
-    id: "indexing",
-    label: "Google Indexing API",
-    status: "off",
-    detail: "사용 안 함 · 일반 블로그는 지원 대상이 아닙니다. 사이트맵·Search Console URL 검사로 확인하세요.",
   };
 }
 
@@ -427,7 +420,6 @@ export async function GET(req: Request) {
     checkBedrock(req.signal),
     checkAzureOpenAI(),
     checkGsc(),
-    Promise.resolve(checkIndexing()),
     checkTistory(),
     checkNaver(),
     checkGoogleTrends(),

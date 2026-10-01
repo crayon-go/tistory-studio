@@ -134,6 +134,7 @@ const REJECTION_LABELS: Record<string, string> = {
   numeric_hook_cap: "숫자 훅 비중 초과(20%)",
   title_form_cap: "제목 형태 편중(40% 초과)",
   entity_cap: "같은 도구·서비스 편중(35% 초과)",
+  gsc_cap: "기존 검색 성과 확장형 비중 초과(20%)",
   duplicate_vs_selected: "선택된 항목과 중복",
 };
 
@@ -222,6 +223,12 @@ export function repairTopicSuggestions(input: {
     .sort((a, b) => titlePreference(a.suggestion.title) - titlePreference(b.suggestion.title) || a.index - b.index);
 
   const maxNovel = Math.floor(expectedTotal * 0.2);
+  // 기존 글의 GSC 검색어에서 온 후보는 배치의 20%까지만. 과거 성과만 좇으면 옛 글 하나가
+  // 인접 주제로 끝없이 증식한다(2026-09 DeepFaceLab 사례). 외부 트렌드와 겹치는 후보는 예외 —
+  // 지금도 화제라는 증거가 있으면 과거 노출은 오히려 가산점이다.
+  const maxGscOnly = Math.max(1, Math.floor(expectedTotal * 0.2));
+  const opportunityById = new Map(input.opportunities.map((item) => [opportunityId(item), item]));
+  let gscOnlyCount = 0;
   const maxDash = Math.floor(expectedTotal * 0.35);
   const maxNumericHook = Math.floor(expectedTotal * 0.2);
   // 한 형태가 배치의 40%를 넘지 못하게 한다 (배치가 작으면 최소 2개는 허용).
@@ -250,6 +257,11 @@ export function repairTopicSuggestions(input: {
       const novel = original.opportunityId === "novel";
       if (novel && novelCount >= maxNovel) {
         skipReasons.set(index, { reason: "novel_cap", category });
+        continue;
+      }
+      const gscOnly = isGscOnlyOpportunity(opportunityById.get(original.opportunityId));
+      if (gscOnly && gscOnlyCount >= maxGscOnly) {
+        skipReasons.set(index, { reason: "gsc_cap", category });
         continue;
       }
 
@@ -305,6 +317,7 @@ export function repairTopicSuggestions(input: {
       });
       usedIndices.add(index);
       if (novel) novelCount++;
+      if (gscOnly) gscOnlyCount++;
       if (form === "dash") dashCount++;
       formCounts.set(form, (formCounts.get(form) ?? 0) + 1);
       if (identity.entity) entityCounts.set(identity.entity, (entityCounts.get(identity.entity) ?? 0) + 1);
@@ -317,7 +330,15 @@ export function repairTopicSuggestions(input: {
   // 막을 만한 필수 조건이 아니므로, 후보 데이터가 부족한 니치 카테고리에서 전체 배치가
   // 통째로 실패하는 것을 막는다.
   for (const [category, target] of input.categoryTargets) {
-    const candidates = valid.filter(({ suggestion }) => suggestion.category === category);
+    // 캡을 넘겨 채울 때도 GSC 확장형은 맨 뒤로 — 제목 형태 캡 등으로 밀린 트렌드 후보가
+    // 남아 있는데 과거 검색어 후보가 빈자리를 먼저 차지하면 gsc_cap이 무력해진다.
+    const candidates = valid
+      .filter(({ suggestion }) => suggestion.category === category)
+      .sort(
+        (a, b) =>
+          Number(isGscOnlyOpportunity(opportunityById.get(a.suggestion.opportunityId))) -
+          Number(isGscOnlyOpportunity(opportunityById.get(b.suggestion.opportunityId)))
+      );
     for (const { suggestion: original, index } of candidates) {
       if (selected.filter((item) => item.category === category).length >= target) break;
       if (usedIndices.has(index)) continue;
@@ -405,6 +426,15 @@ export function repairTopicSuggestions(input: {
     shortfallByCategory,
     rejectionBreakdown,
   };
+}
+
+const GSC_SIGNALS = new Set(["gsc", "gsc:query-page"]);
+const EXTERNAL_TREND_SIGNALS = new Set(["news", "google", "naver", "hackernews", "geeknews", "official"]);
+
+function isGscOnlyOpportunity(opportunity: TopicOpportunity | undefined): boolean {
+  if (!opportunity) return false;
+  const fromGsc = opportunity.type === "gsc_expand" || opportunity.signals.some((signal) => GSC_SIGNALS.has(signal));
+  return fromGsc && !opportunity.signals.some((signal) => EXTERNAL_TREND_SIGNALS.has(signal));
 }
 
 export function isTopicExpired(expiresAt: string | null | undefined, now = new Date()): boolean {

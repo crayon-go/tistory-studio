@@ -5,8 +5,10 @@ import {
   NAVER_KEYWORD_GROUPS,
   OFFICIAL_TREND_FEEDS,
   anthropicNewsHtmlToTrendItems,
+  googleNewsRssToTrendItems,
   naverResultToTrendItem,
   officialRssToTrendItems,
+  parseRss,
 } from "../src/lib/trends";
 
 describe("trends", () => {
@@ -69,5 +71,25 @@ describe("trends", () => {
     assert.equal(items.length, 1);
     assert.equal(items[0].source, "official");
     assert.ok(items[0].text.includes("Anthropic"));
+  });
+  // GeekNews 피드가 Atom으로 바뀐 뒤 <item>만 읽던 파서가 조용히 0건을 반환했다.
+  it("parses Atom entries as well as RSS items", () => {
+    const items = parseRss(
+      `<feed><entry><title>Show GN: 새 AI 도구</title><link rel="alternate" href="https://news.hada.io/topic?id=1&amp;x=2"/><published>2026-09-24T10:00:00+09:00</published></entry></feed>`
+    );
+    assert.equal(items.length, 1);
+    assert.equal(items[0].title, "Show GN: 새 AI 도구");
+    assert.equal(items[0].link, "https://news.hada.io/topic?id=1&x=2");
+    assert.equal(items[0].pubDate, "2026-09-24T10:00:00+09:00");
+  });
+
+  it("moves the Google News publisher suffix into meta", () => {
+    const items = googleNewsRssToTrendItems(
+      `<rss><channel><item><title>앤트로픽, 클로드 오퍼스 5.5 공개 - 테크매체</title><link>https://news.google.com/a</link><pubDate>Thu, 25 Sep 2026 01:00:00 GMT</pubDate></item><item><title>짧음 - 매체</title><link>https://news.google.com/b</link></item></channel></rss>`
+    );
+    assert.equal(items.length, 1);
+    assert.equal(items[0].source, "news");
+    assert.equal(items[0].text, "앤트로픽, 클로드 오퍼스 5.5 공개");
+    assert.equal(items[0].meta, "Thu, 25 Sep 2026 01:00:00 GMT · 테크매체");
   });
 });

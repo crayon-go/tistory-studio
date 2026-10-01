@@ -53,6 +53,7 @@ export interface EnqueueOptions {
 export interface ClaimOptions {
   id?: number;
   types?: string[];
+  excludeTypes?: string[];
   owner: string;
   leaseMs?: number;
   nowMs?: number;
@@ -145,6 +146,11 @@ export function claimJob(options: ClaimOptions): ClaimedJob | null {
     if (types.length > 0) {
       where.push(`type IN (${types.map(() => "?").join(", ")})`);
       params.push(...types);
+    }
+    const excluded = options.excludeTypes?.filter(Boolean) ?? [];
+    if (excluded.length > 0) {
+      where.push(`type NOT IN (${excluded.map(() => "?").join(", ")})`);
+      params.push(...excluded);
     }
     const candidate = conn
       .prepare(`SELECT id FROM jobs WHERE ${where.join(" AND ")} ORDER BY available_at_ms, id LIMIT 1`)

@@ -22,6 +22,8 @@ export type JobHandlerRegistry = Readonly<Record<string, JobHandler>>;
 export interface WorkerOptions {
   owner: string;
   handlers: JobHandlerRegistry;
+  types?: string[];
+  excludeTypes?: string[];
   signal?: AbortSignal;
   pollMs?: number;
   leaseMs?: number;
@@ -44,7 +46,12 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
 export async function runWorkerOnce(options: WorkerOptions): Promise<boolean> {
   const leaseMs = options.leaseMs ?? 60_000;
   const heartbeatMs = options.heartbeatMs ?? Math.max(1_000, Math.floor(leaseMs / 4));
-  const job = claimJob({ owner: options.owner, leaseMs });
+  const job = claimJob({
+    owner: options.owner,
+    leaseMs,
+    types: options.types,
+    excludeTypes: options.excludeTypes,
+  });
   if (!job) return false;
 
   const controller = new AbortController();

@@ -67,36 +67,38 @@ export interface TopicPortfolioSlot {
   guidance: string;
 }
 
-// 2026-07 감사 반영 (테크 니치 내에서만):
-// - comparison_money 10→20%: 애드센스 CPC가 가장 높은 유형인데 최소 배정이었음
-//   (AI 도구 요금제 비교, API 비용 등 테크 키워드 한정)
-// - trend_fast 25→15%: 뉴스 정리형은 실측 성과 최하위(글당 ~2클릭).
-//   단, 시즌성 일정 정리(컨퍼런스 일정 등)는 실측 최고 효율이므로 가이드에 명시.
+// 2026-09-25 트렌드 우선으로 전환:
+// GSC 확장형 35%가 최대 슬롯이고 파생 롱테일까지 GSC 검색어에서 뽑다 보니, 주제 후보 상위
+// 40개가 전부 "이미 우리 글이 노출되는 검색어"였다(외부 트렌드 0개). 예전에 한 번 반응이 좋았던
+// DeepFaceLab 글 하나가 사용법·설치 오류·대안 비교·DeepFaceLive로 계속 증식했다.
+// 과거 성과는 과거 수요다 — 새 독자는 지금 화제인 주제로 들어온다. 트렌드를 최대 슬롯으로,
+// GSC 확장은 지금도 트렌드에서 살아 있는 주제에 한정한 보조 슬롯으로 내린다.
+// (2026-07 감사의 "뉴스 정리형 최하위"는 유지 — 트렌드형도 요약이 아니라 행동·판단 중심)
 export const TOPIC_PORTFOLIO: TopicPortfolioSlot[] = [
   {
-    type: "gsc_expand",
-    label: "GSC 확장형",
-    ratio: 35,
-    guidance: "이미 우리 블로그가 노출되는 검색어를 더 정확한 신규 글로 확장",
+    type: "trend_fast",
+    label: "트렌드 후킹형",
+    ratio: 45,
+    guidance:
+      "최근 3~7일 외부(뉴스·공식 발표·커뮤니티)에서 화제인 모델·도구·기능·정책 변화 중 비개발자가 \"나도 써볼까\", \"나한테 뭐가 달라지나\"를 느낄 주제. 단순 뉴스 요약 ❌ — 지금 해볼 수 있는 행동이나 판단 기준으로",
   },
   {
     type: "longtail_problem",
     label: "롱테일 문제해결형",
-    ratio: 25,
-    guidance: "경쟁이 낮고 검색 의도가 강한 오류·설치·설정·사용법 키워드 공략",
+    ratio: 20,
+    guidance: "화제가 된 새 도구·기능을 막 써본 사람이 부딪히는 오류·설치·설정·사용법 (옛 도구 ❌)",
   },
   {
     type: "comparison_money",
     label: "비교/가격/대안형",
-    ratio: 20,
-    guidance: "광고 클릭 의도가 강한 가격·비교·대안·추천 키워드 공략 (AI 도구 요금제·API 비용·구독 비교 등)",
+    ratio: 15,
+    guidance: "새로 나온 도구와 기존 도구의 비교, 무료로 풀린 범위, 바뀐 요금 (AI 도구 요금제·API 비용·구독 비교 등)",
   },
   {
-    type: "trend_fast",
-    label: "급상승 선점형",
+    type: "gsc_expand",
+    label: "GSC 확장형",
     ratio: 15,
-    guidance:
-      "최근 상승한 모델·도구·정책·가격·장애 이슈를 빠르게 선점. 단순 뉴스 정리 ❌ — 독자가 할 수 있는 행동 중심. 컨퍼런스·행사 일정 정리는 실측 최고 효율이므로 우대",
+    guidance: "보조 슬롯. 이미 노출되는 검색어 확장은 지금도 외부 트렌드에서 살아 있는 주제만 — 몇 년 전 유행한 도구는 노출이 커도 제외",
   },
   {
     type: "brand_experiment",
@@ -109,16 +111,24 @@ export const TOPIC_PORTFOLIO: TopicPortfolioSlot[] = [
 const PROBLEM_RE =
   /(안됨|안 돼|오류|에러|해결|설치|사용법|하는 법|방법|느림|느릴|먹통|권한|command not found|permission denied|not found|failed|fix|troubleshoot)/i;
 const MONEY_RE = /(가격|비용|요금|요금제|무료|유료|할인|대안|비교|vs|추천|플랜|구독|API 가격|pricing|alternative)/i;
-const TREND_RE = /(출시|공개|업데이트|신기능|발표|정책|장애|인수|논란|베타|preview|release|launch|update)/i;
+const TREND_RE = /(출시|공개|업데이트|신기능|발표|정책|장애|인수|논란|베타|도입|탑재|선보|개편|유료화|중단|종료|preview|release|launch|update)/i;
 const BRAND_RE = /(자동화|실험|직접|후기|워크플로우|세팅|운영|블로그|수익화|agent|mcp)/i;
 const TECH_AI_RE =
-  /(ai|llm|gpt|chatgpt|claude|gemini|openai|anthropic|perplexity|cursor|copilot|windsurf|vscode|visual studio|github|git|docker|kubernetes|cloudflare|ollama|rag|mcp|api|node|npm|python|javascript|typescript|react|next\.?js|go|golang|rust|zig|swift|linux|ubuntu|wsl|terminal|터미널|코딩|개발|프로그래밍|프롬프트|인공지능|생성형|자동화|챗봇|모델|로컬\s*ai|서버|클라우드|데이터베이스|벡터|딥페이크|deepface|구글포토|google photos|이미지\s*ai|컴퓨터\s*제어)/i;
+  /(ai|llm|gpt|chatgpt|claude|gemini|openai|anthropic|perplexity|제미나이|클로드|앤트로픽|코파일럿|퍼플렉시티|딥시크|deepseek|grok|그록|미드저니|midjourney|cursor|copilot|windsurf|vscode|visual studio|github|git|docker|kubernetes|cloudflare|ollama|rag|mcp|api|node|npm|python|javascript|typescript|react|next\.?js|go|golang|rust|zig|swift|linux|ubuntu|wsl|terminal|터미널|코딩|개발|프로그래밍|프롬프트|인공지능|생성형|자동화|챗봇|모델|로컬\s*ai|서버|클라우드|데이터베이스|벡터|딥페이크|deepface|구글포토|google photos|이미지\s*ai|컴퓨터\s*제어)/i;
+
+// 외부 트렌드 소스 — 여기서 온 신호는 "지금" 수요다.
+const TREND_SOURCES = new Set(["news", "google", "naver", "hackernews", "geeknews", "official"]);
+// GSC 신호의 점수 상한. 과거 노출이 아무리 커도 지금 화제인 트렌드 헤드라인을 이기지 못하게 한다.
+// (전에는 GSC 노출 점수가 97까지 올라 상위 후보를 독점했다.) 트렌드와 겹치면 교차 출처 가산을 받는다.
+const GSC_SCORE_CAP = 50;
+// 파생 롱테일("X 사용법", "X 가격")은 템플릿이라 실제 트렌드 헤드라인보다 낮게 둔다.
+const DERIVED_SCORE_CAP = 48;
 
 export function classifyOpportunity(text: string, source?: string): TopicOpportunityType {
   if (MONEY_RE.test(text)) return "comparison_money";
   if (PROBLEM_RE.test(text)) return "longtail_problem";
   if (source === "gsc") return "gsc_expand";
-  if (TREND_RE.test(text) || source === "google" || source === "naver") return "trend_fast";
+  if (TREND_RE.test(text) || (source && TREND_SOURCES.has(source))) return "trend_fast";
   if (BRAND_RE.test(text)) return "brand_experiment";
   return "longtail_problem";
 }
@@ -133,8 +143,9 @@ export function buildTopicOpportunities(input: {
   performanceWeights?: StrategyPerformanceWeights;
   includeDerived?: boolean;
   limit?: number;
+  now?: Date;
 }): TopicOpportunity[] {
-  const existingTexts = input.existing.flatMap((t) => [t.title, t.keyword ?? ""]);
+  const now = input.now ?? new Date();
   const merged = new Map<string, TopicOpportunity>();
 
   for (const row of input.gscQueryPages ?? []) {
@@ -145,13 +156,11 @@ export function buildTopicOpportunities(input: {
     const mismatchBonus = queryPageMismatchScore(seed, row.page, input.existing);
     const gscOpportunity = Math.min(38, row.impressions / 7) + (ctr < 0.02 ? 14 : 4);
     const positionBonus = row.position > 6 && row.position < 35 ? 12 : 4;
-    const rawScore = Math.round(
-      gscOpportunity + positionBonus + mismatchBonus + intentScore(seed) + authorityScore(seed, existingTexts)
-    );
+    const rawScore = Math.round(gscOpportunity + positionBonus + mismatchBonus + intentScore(seed));
     upsertOpportunity(merged, {
       seed,
       type: "gsc_expand",
-      score: capLowVolumeScore(rawScore, row.impressions),
+      score: Math.min(GSC_SCORE_CAP, capLowVolumeScore(rawScore, row.impressions)),
       reason: `GSC query-page: "${shortenPath(row.page)}"에 노출 ${row.impressions}회, CTR ${(ctr * 100).toFixed(1)}%, 평균 ${row.position.toFixed(1)}위${mismatchBonus >= 10 ? ", 정확 대응글 부족" : ""}`,
       signals: ["gsc:query-page"],
     });
@@ -165,40 +174,48 @@ export function buildTopicOpportunities(input: {
     const ctr = query.ctr ?? (query.impressions > 0 ? query.clicks / query.impressions : 0);
     const gscOpportunity = Math.min(35, query.impressions / 8) + (ctr < 0.015 ? 16 : 4);
     const positionBonus = query.position > 8 && query.position < 35 ? 10 : 3;
-    const rawScore = Math.round(gscOpportunity + positionBonus + intentScore(seed) + authorityScore(seed, existingTexts));
+    const rawScore = Math.round(gscOpportunity + positionBonus + intentScore(seed));
     upsertOpportunity(merged, {
       seed,
       type,
-      score: capLowVolumeScore(rawScore, query.impressions),
+      score: Math.min(GSC_SCORE_CAP, capLowVolumeScore(rawScore, query.impressions)),
       reason: `GSC 노출 ${query.impressions}회, CTR ${(ctr * 100).toFixed(1)}%, 평균 ${query.position.toFixed(1)}위`,
       signals: ["gsc"],
     });
   }
 
-  for (const trend of input.trends) {
+  const relevantTrends = input.trends.filter((trend) => trend.text.trim() && isTechAiRelevant(trend.text));
+  const buzz = trendBuzzCounts(relevantTrends);
+  for (const trend of relevantTrends) {
     const seed = trend.text.trim();
-    if (!seed) continue;
-    if (!isTechAiRelevant(seed)) continue;
     const type = classifyOpportunity(seed, trend.source);
+    const recency = recencyBonus(trend.meta, now);
+    const buzzCount = Math.max(0, ...canonicalSignalKeys(seed).map((key) => buzz.get(key) ?? 0));
+    // 여러 헤드라인이 같은 대상을 다루면 지금 화제라는 뜻이다.
+    const buzzBonus = buzzCount >= 2 ? Math.min(8, (buzzCount - 1) * 2) : 0;
     upsertOpportunity(merged, {
       seed,
       type,
-      score: Math.round(trendSourceScore(trend) + intentScore(seed) + authorityScore(seed, existingTexts)),
-      reason: `${trend.source}${trend.meta ? `: ${trend.meta}` : " 신호"}`,
+      score: Math.round(trendSourceScore(trend) + intentScore(seed) + recency + buzzBonus),
+      reason: `${trend.source}${trend.meta ? `: ${trend.meta}` : " 신호"}${recency ? ` / 최근 ${recency > 4 ? "48시간" : "7일"}` : ""}${buzzBonus ? ` / 화제 헤드라인 ${buzzCount}건` : ""}`,
       signals: [trend.source],
     });
   }
 
   if (input.includeDerived !== false) {
-    const bases = [...merged.values()].slice(0, 20);
+    // 파생 롱테일은 외부 트렌드 신호에서만 뽑는다. GSC 검색어에서 뽑으면 옛 글 하나가
+    // 사용법·설치 오류·대안 비교로 끝없이 증식한다(DeepFaceLab 사례).
+    const bases = [...merged.values()]
+      .filter((item) => item.signals.some((signal) => TREND_SOURCES.has(signal)))
+      .slice(0, 20);
     for (const derived of deriveLongtailSeeds(bases.map((item) => item.seed))) {
       if (!isTechAiRelevant(derived.seed)) continue;
       if (merged.has(normalizeSeed(derived.seed))) continue;
-      const rawScore = Math.round(30 + intentScore(derived.seed) + authorityScore(derived.seed, existingTexts));
+      const rawScore = Math.round(30 + intentScore(derived.seed));
       upsertOpportunity(merged, {
         seed: derived.seed,
         type: derived.type,
-        score: Math.min(rawScore, 62),
+        score: Math.min(rawScore, DERIVED_SCORE_CAP),
         reason: derived.reason,
         signals: ["derived:longtail"],
       });
@@ -395,9 +412,9 @@ function canonicalSignalKeys(text: string): string[] {
   const lower = text.toLowerCase();
   const keys: string[] = [];
   const patterns: Array<[string, RegExp]> = [
-    ["openai", /openai|chatgpt|gpt-?\d|sora|codex/],
-    ["anthropic", /anthropic|claude|opus|sonnet/],
-    ["google-ai", /google ai|gemini|notebooklm|veo|ai studio/],
+    ["openai", /openai|chatgpt|gpt-?\d|sora|codex|오픈ai|챗gpt|챗지피티/],
+    ["anthropic", /anthropic|claude|opus|sonnet|앤트로픽|클로드/],
+    ["google-ai", /google ai|gemini|notebooklm|veo|ai studio|제미나이|구글 ai/],
     ["cloudflare", /cloudflare|workers|tunnel|workflow/],
     ["github", /github|copilot|actions/],
     ["huggingface", /hugging ?face|transformers|spaces/],
@@ -414,12 +431,35 @@ function canonicalSignalKeys(text: string): string[] {
 function trendSourceScore(trend: TrendSignal): number {
   const meta = trend.meta ?? "";
   const rising = /(급상승|상승|breakout|\+|K\+|M\+)/i.test(meta);
+  // 뉴스 헤드라인이 가장 강하다 — 비개발자가 실제로 접하는 화제다.
+  if (trend.source === "news") return 40;
   if (trend.source === "naver") return rising ? 38 : 26;
   if (trend.source === "google") return rising ? 36 : 28;
-  if (trend.source === "geeknews") return 24;
-  if (trend.source === "hackernews") return 22;
-  if (trend.source === "official") return 34;
+  if (trend.source === "official") return 32;
+  if (trend.source === "geeknews") return 30;
+  if (trend.source === "hackernews") return 28;
   return 18;
+}
+
+// meta에 발행 시각이 있으면 신선도 가산. 48시간 이내 +6, 7일 이내 +3.
+function recencyBonus(meta: string | undefined, now: Date): number {
+  const raw = meta?.split(" · ")[0]?.trim();
+  if (!raw) return 0;
+  const published = Date.parse(raw);
+  if (!Number.isFinite(published)) return 0;
+  const hours = (now.getTime() - published) / 3_600_000;
+  if (hours < -24) return 0;
+  if (hours <= 48) return 6;
+  if (hours <= 24 * 7) return 3;
+  return 0;
+}
+
+function trendBuzzCounts(trends: TrendSignal[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const trend of trends) {
+    for (const key of canonicalSignalKeys(trend.text)) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
 }
 
 function extractTopicEntity(text: string): string | null {
@@ -431,7 +471,7 @@ function extractTopicEntity(text: string): string | null {
   }
 
   const known = normalized.match(
-    /(Claude Code|Claude Artifacts|Claude|ChatGPT API|ChatGPT|OpenAI|Gemini|Perplexity|Cursor|GitHub Copilot|Copilot|Windsurf|Ollama|LM Studio|Cloudflare Tunnel|Cloudflare|VS Code|vscode|Docker|GitHub Actions|Next\.js|React|TypeScript|Node\.js|npm|RAG|MCP|Chroma|DeepFaceLab|DeepFaceLive|Sora|Runway|NotebookLM|n8n|Zapier|Make)/i
+    /(Claude Code|Claude Artifacts|Claude|ChatGPT API|ChatGPT|OpenAI|Gemini|Perplexity|Cursor|GitHub Copilot|Copilot|Windsurf|Ollama|LM Studio|Cloudflare Tunnel|Cloudflare|VS Code|vscode|Docker|GitHub Actions|Next\.js|React|TypeScript|Node\.js|npm|RAG|MCP|Chroma|Sora|Runway|NotebookLM|n8n|Zapier|Make)/i
   );
   if (known) return normalizeEntityName(known[1]);
 
@@ -492,19 +532,6 @@ function intentScore(text: string): number {
   if (/\d|년|월|202\d/.test(text)) score += 5;
   if (text.length >= 8 && text.length <= 32) score += 6;
   return score;
-}
-
-function authorityScore(seed: string, existingTexts: string[]): number {
-  const seedTokens = tokenize(seed);
-  if (seedTokens.length === 0) return 0;
-  let best = 0;
-  for (const text of existingTexts) {
-    const tokens = tokenize(text);
-    if (tokens.length === 0) continue;
-    const overlap = seedTokens.filter((token) => tokens.includes(token)).length;
-    best = Math.max(best, overlap / Math.max(seedTokens.length, 1));
-  }
-  return Math.round(best * 15);
 }
 
 function queryPageMismatchScore(

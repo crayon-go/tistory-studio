@@ -3,6 +3,8 @@ import "../envConfig";
 import os from "node:os";
 import { startBackupScheduler } from "../src/lib/backups";
 import { closeDb } from "../src/lib/db";
+import { DRAFT_CONCURRENCY } from "../src/lib/draft-jobs";
+import type { ClaimedJob } from "../src/lib/jobs";
 import { draftJobHandler } from "../src/lib/draft-worker";
 import { draftRepairJobHandler } from "../src/lib/draft-repair";
 import { draftEditorialJobHandler } from "../src/lib/draft-editorial";
@@ -67,12 +69,12 @@ async function main() {
       log.info("scheduler.stopped", { scheduler: "backup" });
     });
     log.info("scheduler.started", { scheduler: "backup" });
-    await runWorker({
+    const workerOptions = {
       owner,
       handlers,
       signal: controller.signal,
       heartbeatMs: 1_000,
-      onError(error, job) {
+      onError(error: unknown, job: ClaimedJob) {
         log.error("job.failed", error, {
           jobId: job.id,
           jobType: job.type,
@@ -80,7 +82,23 @@ async function main() {
           maxAttempts: job.max_attempts,
         });
       },
-    });
+    };
+    // Drafts get their own slots so long generations run in parallel without
+    // blocking publish/maintenance jobs, which stay strictly serial.
+    const loops = [
+      runWorker({ ...workerOptions, excludeTypes: ["draft"] }),
+      ...Array.from({ length: DRAFT_CONCURRENCY }, () =>
+        runWorker({ ...workerOptions, types: ["draft"] })
+      ),
+    ].map((loop) =>
+      loop.catch((error: unknown) => {
+        controller.abort(error);
+        throw error;
+      })
+    );
+    // Let every loop wind down before cleanup closes the DB.
+    const failure = (await Promise.allSettled(loops)).find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
   } finally {
     const reason = controller.signal.aborted ? String(controller.signal.reason) : "completed";
     controller.abort("worker stopped");

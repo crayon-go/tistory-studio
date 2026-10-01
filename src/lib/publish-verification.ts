@@ -48,7 +48,6 @@ export async function markVerifiedPublished(
           AND p.cancelled_at IS NULL
           AND p.published_at IS NULL
           AND ${NO_UNRESOLVED_EFFECT}
-          AND datetime(p.scheduled_at) <= datetime('now')
           AND COALESCE(CAST(v.value AS INTEGER), 0) <= ?
        ORDER BY COALESCE(CAST(v.value AS INTEGER), 0), p.id
        LIMIT ?`
@@ -76,18 +75,20 @@ export async function markVerifiedPublished(
       await verifyUrl(item.tistory_url, item.title, options.signal).catch(() => false) ? item.tistory_url : null);
     throwIfAborted(options.signal);
     if (publicUrl) {
+      // Handed-off drafts go live whenever the operator schedules them, so public proof wins over the planned time.
+      const publishedAt = (rssUrl && rssItems.find((rss) => rss.link === rssUrl)?.publishedAt) || sqliteNow();
       const changed = conn.transaction(() => {
         if (!hasUnambiguousProofOwner(conn, item, publicUrl)) return false;
         const published = conn
           .prepare(
-            `UPDATE posts SET published_at = datetime('now'), tistory_url = ?
+            `UPDATE posts SET published_at = ?, tistory_url = ?
              WHERE id = ? AND cancelled_at IS NULL AND published_at IS NULL
-               AND tistory_url IS ? AND datetime(scheduled_at) <= datetime('now')
+               AND tistory_url IS ?
                AND EXISTS (SELECT 1 FROM drafts d JOIN topics t ON t.id = d.topic_id
                  WHERE d.id = posts.draft_id AND d.title IS ?
                    AND t.status = 'scheduled' AND ${NO_UNRESOLVED_EFFECT})`
           )
-          .run(publicUrl, item.post_id, item.tistory_url, item.title);
+          .run(publishedAt, publicUrl, item.post_id, item.tistory_url, item.title);
         if (published.changes === 1) {
           transitionTopicStatus(conn, item.topic_id, "published");
           ensureStrategyMeasurementsForPost(conn, {
@@ -95,7 +96,7 @@ export async function markVerifiedPublished(
             draftId: item.draft_id,
             topicId: item.topic_id,
             tistoryUrl: publicUrl,
-            publishedAt: new Date().toISOString(),
+            publishedAt,
           });
           upsertExperimentSnapshot(conn, item.topic_id);
           conn.prepare("DELETE FROM settings WHERE key = ?").run(`publish.verify:${item.post_id}`);
@@ -187,19 +188,28 @@ function backfillUrlsFromRss(conn: ReturnType<typeof db>, rssText: string): numb
   return filled;
 }
 
-function parseRssItems(rssText: string): { title: string; link: string }[] {
-  const out: { title: string; link: string }[] = [];
+function parseRssItems(rssText: string): { title: string; link: string; publishedAt: string | null }[] {
+  const out: { title: string; link: string; publishedAt: string | null }[] = [];
   const feed = rssText.replace(/<(description|content:encoded)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
   for (const m of feed.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)) {
     const block = m[1];
     const title = block.match(/<title>([\s\S]*?)<\/title>/)?.[1]?.trim();
     const link = block.match(/<link>([\s\S]*?)<\/link>/)?.[1]?.trim();
     const url = link ? articleUrl(decodeXml(link)) : null;
+    const pubDate = new Date(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1]?.trim() ?? "");
     if (title && url) {
-      out.push({ title, link: url });
+      out.push({ title, link: url, publishedAt: Number.isNaN(pubDate.getTime()) ? null : sqliteTime(pubDate) });
     }
   }
   return out;
+}
+
+function sqliteTime(date: Date): string {
+  return date.toISOString().slice(0, 19).replace("T", " ");
+}
+
+function sqliteNow(): string {
+  return sqliteTime(new Date());
 }
 
 async function verifyUrl(url: string, title: string, signal?: AbortSignal): Promise<boolean> {
@@ -283,16 +293,22 @@ function hasUnambiguousProofOwner(
     (!candidate.tistory_url && titleForProof(other.title ?? "") === titleForProof(candidate.title ?? "")));
 }
 
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
+  mdash: "—", ndash: "–", middot: "·", hellip: "…", lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”",
+};
+
 function decodeXml(value: string): string {
   const cdata = value.trim().match(/^<!\[CDATA\[([\s\S]*)\]\]>$/);
   if (cdata) return cdata[1];
-  return value.replace(
-    /&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (entity, code: string) => {
-      if (code.startsWith("#")) {
-        const n = code[1].toLowerCase() === "x" ? parseInt(code.slice(2), 16) : Number(code.slice(1));
-        return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : entity;
-      }
-      return ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[code.toLowerCase()] ?? entity;
+  const decodeOnce = (text: string) => text.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (entity, code: string) => {
+    if (code.startsWith("#")) {
+      const n = code[1].toLowerCase() === "x" ? parseInt(code.slice(2), 16) : Number(code.slice(1));
+      return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : entity;
     }
-  ).trim();
+    return NAMED_ENTITIES[code.toLowerCase()] ?? entity;
+  });
+  // Tistory RSS escapes titles twice (`&amp;mdash;`), so one pass leaves `&mdash;` behind.
+  const once = decodeOnce(value);
+  return (once === value ? once : decodeOnce(once)).trim();
 }

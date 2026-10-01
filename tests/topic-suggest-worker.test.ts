@@ -128,6 +128,28 @@ describe("topic suggestion worker", () => {
     assert.equal((dbMod.db().prepare("SELECT COUNT(*) AS count FROM usage_events").get() as { count: number }).count, 1);
   });
 
+  it("queues a draft job for every committed suggestion in the same transaction", async () => {
+    const draftEnqueue = await import("../src/lib/draft-enqueue");
+    const calls = { count: 0 };
+    const claim = claimSuggestion(undefined, 10_000, 2);
+    const deps = dependencies(calls, [
+      "Claude Code 시작 전 확인할 설정과 준비 순서",
+      "Claude Code 기본 기능으로 문서 정리하는 방법",
+    ]);
+    deps.enqueueDrafts = (conn, ids) => ids.filter((id) => draftEnqueue.enqueueDraftForTopic(conn, id).kind === "queued").length;
+    const result = await suggestWorker.createTopicSuggestJobHandler(deps)(context(claim)) as import("../src/lib/topic-suggest-jobs").TopicSuggestResult;
+
+    assert.equal(result.drafts_enqueued, 2);
+    assert.deepEqual(
+      dbMod.db().prepare("SELECT DISTINCT status FROM topics").all(),
+      [{ status: "drafting" }]
+    );
+    assert.deepEqual(
+      dbMod.db().prepare("SELECT idempotency_key, status FROM jobs WHERE type = 'draft' ORDER BY id").all(),
+      result.ids.map((id) => ({ idempotency_key: `draft:${id}`, status: "pending" }))
+    );
+  });
+
   it("replays the atomic receipt after lease recovery without rerunning dependencies", async () => {
     const now = Date.now() + 10;
     const calls = { count: 0 };

@@ -4,8 +4,8 @@ export type TopicStatus =
   | "queued"
   | "drafting"
   | "thumbnailing"
-  | "review"
-  | "ready" // 검수 완료 → 예약 발행 대기
+  | "review" // 초안은 있으나 발행대기 필수 항목이 빠져 확인 필요
+  | "ready" // 자동 생성 완료 → 예약 발행 대기
   | "scheduled" // 티스토리에 예약글로 등록됨
   | "published" // (레거시) 수동 발행 완료
   | "archived";
@@ -40,6 +40,7 @@ export interface TopicRow {
   semantic_identity?: string | null;
   cannibalization_warning?: string | null;
   is_stale?: boolean;
+  pipeline_issue?: string | null; // 자동 진행(초안 → 발행대기)이 멈춘 이유. queued/review에서만 채워짐.
 }
 
 // 초안 생성 진행 상태 (TopicCard, ProgressBar에서 사용)

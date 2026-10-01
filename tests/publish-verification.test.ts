@@ -104,6 +104,30 @@ it("decodes entities and collapses whitespace without removing title characters"
   assert.equal((await verify(dbMod.db())).verified, 1);
 });
 
+it("matches Tistory's double-escaped RSS titles", async () => {
+  seed('"정책 위반" 왜 뜨나 — 메일·리다이렉트 점검', null);
+  feed = rss("&amp;quot;정책 위반&amp;quot; 왜 뜨나 &amp;mdash; 메일&amp;middot;리다이렉트 점검", "https://blog.example.test/1");
+  assert.equal((await verify(dbMod.db())).verified, 1);
+});
+
+it("publishes handed-off posts that went live before the planned time, recording the RSS publish time", async () => {
+  const row = seed("early handoff", null);
+  dbMod.db().prepare("UPDATE posts SET scheduled_at = datetime('now', '+2 days') WHERE id = ?").run(row.postId);
+  feed = `<rss><channel><item><title>early handoff</title><link>https://blog.example.test/7</link>
+    <pubDate>Sat, 26 Sep 2026 06:34:47 +0900</pubDate></item></channel></rss>`;
+  assert.equal((await verify(dbMod.db())).verified, 1);
+  assert.equal(topicStatus(row.topicId), "published");
+  assert.deepEqual(dbMod.db().prepare("SELECT published_at FROM posts WHERE id = ?").get(row.postId),
+    { published_at: "2026-09-25 21:34:47" });
+});
+
+it("keeps future posts scheduled until they are publicly visible", async () => {
+  const row = seed("not yet live", null);
+  dbMod.db().prepare("UPDATE posts SET scheduled_at = datetime('now', '+2 days') WHERE id = ?").run(row.postId);
+  assert.equal((await verify(dbMod.db())).verified, 0);
+  assert.equal(topicStatus(row.topicId), "scheduled");
+});
+
 it("rejects duplicate local title candidates even beyond the verification limit", async () => {
   const first = seed("same title", null);
   const second = seed("same  title", null);

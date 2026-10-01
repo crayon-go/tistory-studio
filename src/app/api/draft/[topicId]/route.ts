@@ -1,8 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { enqueueJob } from "@/lib/jobs";
-import type { DraftJobPayload } from "@/lib/draft-worker";
-import { canTransitionTopicStatus, transitionTopicStatus } from "@/lib/topic-state";
+import { enqueueDraftForTopic } from "@/lib/draft-enqueue";
 import { harvestModeBlock } from "@/lib/harvest";
 
 export async function POST(
@@ -20,46 +18,7 @@ export async function POST(
 
   const conn = db();
   try {
-    const result = conn.transaction(() => {
-      const topic = conn
-        .prepare("SELECT id, title, status FROM topics WHERE id = ?")
-        .get(topicId) as { id: number; title: string; status: string } | undefined;
-      if (!topic) return { kind: "not_found" as const };
-
-      if (topic.status === "drafting" || topic.status === "thumbnailing") {
-        const active = conn
-          .prepare(
-            `SELECT id FROM jobs
-             WHERE queue_version = 1 AND type = 'draft' AND idempotency_key = ?
-               AND status IN ('pending', 'running')
-             ORDER BY id DESC LIMIT 1`
-          )
-          .get(`draft:${topic.id}`) as { id: number } | undefined;
-        if (active) return { kind: "queued" as const, jobId: active.id, inserted: false };
-      }
-
-      if (!canTransitionTopicStatus(topic.status, "drafting")) {
-        return { kind: "conflict" as const, status: topic.status };
-      }
-
-      const existingDraft = conn
-        .prepare("SELECT id, revision FROM drafts WHERE topic_id = ?")
-        .get(topic.id) as { id: number; revision: number } | undefined;
-      const payload: DraftJobPayload = {
-        topicId: topic.id,
-        expectedDraft: existingDraft ?? null,
-      };
-      const queued = enqueueJob("draft", payload, {
-        idempotencyKey: `draft:${topic.id}`,
-        maxAttempts: 1,
-      });
-      transitionTopicStatus(conn, topic.id, "drafting");
-      return {
-        kind: "queued" as const,
-        jobId: queued.job.id,
-        inserted: queued.inserted,
-      };
-    }).immediate();
+    const result = conn.transaction(() => enqueueDraftForTopic(conn, topicId)).immediate();
 
     if (result.kind === "not_found") {
       return NextResponse.json({ error: "topic not found" }, { status: 404 });

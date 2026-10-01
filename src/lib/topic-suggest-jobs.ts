@@ -21,6 +21,8 @@ export interface TopicSuggestPayload {
 export interface TopicSuggestResult {
   added: number;
   ids: number[];
+  /** 추천과 함께 자동 등록된 초안 작업 수. 수확 실험 중에는 0. */
+  drafts_enqueued?: number;
   skipped_duplicates: number;
   /** 목표 대비 부족분. 0이 아니어도 추가된 주제는 그대로 살린다. */
   shortfall?: number;
@@ -34,7 +36,6 @@ export interface TopicSuggestResult {
     search_ad_count: number;
     search_ad_errors: string[];
     search_ad_skipped: boolean;
-    performance_weights: string[];
     trend_errors: { source: string; message: string }[];
     gsc: "loaded" | "skipped";
   };

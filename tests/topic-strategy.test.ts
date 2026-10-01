@@ -257,4 +257,51 @@ describe("topic-strategy", () => {
     assert.ok(naver.score > 45);
     assert.ok(official.signals.includes("cross-source"));
   });
+  // 2026-09-25: 과거 GSC 노출이 큰 옛 도구(DeepFaceLab)의 파생 주제가 배치를 계속 채웠다.
+  // 외부 트렌드가 GSC보다 앞서고, 파생 롱테일은 트렌드 근거에서만 나와야 한다.
+  it("ranks fresh external trends above large legacy GSC demand", () => {
+    const now = new Date("2026-09-25T09:00:00+09:00");
+    const opportunities = buildTopicOpportunities({
+      existing: [{ title: "DeepFaceLab 사용법", keyword: "DeepFaceLab", category: "AI" }],
+      trends: [
+        { source: "news", text: "앤트로픽, 클로드 오퍼스 5.5 공개", meta: "Thu, 25 Sep 2026 01:00:00 GMT · 테크매체" },
+      ],
+      gscQueries: [
+        { query: "deepfacelab 사용법", clicks: 30, impressions: 4000, ctr: 0.0075, position: 9 },
+      ],
+      now,
+    });
+
+    const newsIndex = opportunities.findIndex((item) => item.signals.includes("news"));
+    const gscIndex = opportunities.findIndex((item) => item.seed === "deepfacelab 사용법");
+    assert.ok(newsIndex >= 0 && gscIndex >= 0);
+    assert.ok(newsIndex < gscIndex, "외부 트렌드가 과거 GSC 수요보다 뒤에 있음");
+    assert.equal(opportunities[newsIndex].type, "trend_fast");
+    assert.ok(opportunities[gscIndex].score <= 50);
+    assert.ok(
+      !opportunities.some((item) => item.signals.includes("derived:longtail") && /deepface/i.test(item.seed)),
+      "GSC 검색어에서 파생 롱테일이 생성됨"
+    );
+  });
+
+  it("gives recent and widely covered headlines a bonus", () => {
+    const now = new Date("2026-09-25T09:00:00+09:00");
+    const fresh = "Thu, 25 Sep 2026 01:00:00 GMT · 매체A";
+    const stale = "Mon, 01 Sep 2026 01:00:00 GMT · 매체B";
+    const [recent] = buildTopicOpportunities({
+      existing: [],
+      trends: [{ source: "news", text: "퍼플렉시티 코멧 브라우저 공개", meta: fresh }],
+      gscQueries: [],
+      includeDerived: false,
+      now,
+    });
+    const [old] = buildTopicOpportunities({
+      existing: [],
+      trends: [{ source: "news", text: "퍼플렉시티 코멧 브라우저 공개", meta: stale }],
+      gscQueries: [],
+      includeDerived: false,
+      now,
+    });
+    assert.ok(recent.score > old.score, `recent ${recent.score} <= old ${old.score}`);
+  });
 });

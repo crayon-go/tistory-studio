@@ -1,4 +1,5 @@
-import { db } from "@/lib/db";
+import { db, getHarvestMode } from "@/lib/db";
+import { enqueueDraftForTopic } from "@/lib/draft-enqueue";
 import { blogBrand } from "./brand";
 import { anthropic, completedModelText, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG } from "@/lib/anthropic";
 import { runModelRequest } from "./model-request";
@@ -22,12 +23,6 @@ import {
   type TopicSuggestionContract,
 } from "@/lib/topic-suggestion-policy";
 import { fetchNaverSerpCompetition, type SerpCompetition } from "@/lib/serp-competition";
-import {
-  deriveStrategyPerformanceWeights,
-  summarizeStrategyPerformance,
-  type StrategyPerformanceWeights,
-  type StrategyPostMeta,
-} from "@/lib/strategy-performance";
 import { fetchNaverSearchAdKeywords } from "@/lib/naver-search-ad";
 import { NonRetryableJobError, type JobHandler, type JobHandlerContext } from "@/lib/job-worker";
 import {
@@ -63,6 +58,14 @@ export interface TopicSuggestWorkerDependencies {
   ) => ReturnType<typeof fetchNaverSearchAdKeywords>;
   generate: (prompt: string, signal: AbortSignal, onText: (chars: number) => void) => Promise<GeneratedSuggestions>;
   usage: typeof recordUsage;
+  /** 추천 커밋과 같은 트랜잭션에서 새 주제의 초안 작업을 등록한다. 없으면 queued로 남는다. */
+  enqueueDrafts?: (conn: ReturnType<typeof db>, topicIds: number[]) => number;
+}
+
+// 추천 → 초안 → 발행대기까지 자동 진행. 수확 실험 중에는 초안 생성이 잠기므로 후보로만 남긴다.
+function enqueueSuggestedDrafts(conn: ReturnType<typeof db>, topicIds: number[]): number {
+  if (getHarvestMode()) return 0;
+  return topicIds.filter((id) => enqueueDraftForTopic(conn, id).kind === "queued").length;
 }
 
 export const defaultTopicSuggestWorkerDependencies: TopicSuggestWorkerDependencies = {
@@ -72,6 +75,7 @@ export const defaultTopicSuggestWorkerDependencies: TopicSuggestWorkerDependenci
   searchAds: (keywords) => fetchNaverSearchAdKeywords(keywords, { limit: 15 }),
   generate: generateSuggestions,
   usage: recordUsage,
+  enqueueDrafts: enqueueSuggestedDrafts,
 };
 
 export function createTopicSuggestJobHandler(
@@ -108,7 +112,6 @@ async function handleTopicSuggestJob(
     trends: trends?.items ?? [],
     gscQueries: gsc?.topQueries ?? [],
     gscQueryPages: gsc?.queryPages ?? [],
-    performanceWeights: gsc?.strategyWeights,
     limit: 30,
   });
   const [competition, searchAds] = await Promise.all([
@@ -137,7 +140,8 @@ async function handleTopicSuggestJob(
     gscQueryPages: gsc?.queryPages ?? [],
     competition: competition.items,
     searchAds: searchAds.items,
-    performanceWeights: gsc?.strategyWeights,
+    // 기존 발행 성과 가중치는 적용하지 않는다(2026-09-25). 잘 된 유형·시그널을 더 밀어주면
+    // 과거에 한 번 터진 주제의 인접 글만 계속 나온다 — 주제 선정은 외부 트렌드가 주도한다.
     // 전체 카테고리 새로고침은 카테고리 13개 × perCategory개를 요구하므로,
     // 근거(opportunity) 후보가 부족하면 LLM이 novel(근거 없는 창작)로 채워 다양성 캡에 걸린다.
     // 여유분까지 근거 있는 후보로 덮으려면 목표+여유분보다 더 넉넉해야 한다.
@@ -268,9 +272,11 @@ function commitSuggestions(
         );
       insertedIds.push(Number(inserted.lastInsertRowid));
     }
+    const draftsEnqueued = dependencies.enqueueDrafts?.(conn, insertedIds) ?? 0;
     const result: TopicSuggestResult = {
       added: insertedIds.length,
       ids: insertedIds,
+      drafts_enqueued: draftsEnqueued,
       skipped_duplicates: input.skippedDuplicates,
       shortfall: input.shortfall,
       shortfall_categories: input.shortfallCategories,
@@ -283,7 +289,6 @@ function commitSuggestions(
         search_ad_count: input.searchAds.items.length,
         search_ad_errors: input.searchAds.errors,
         search_ad_skipped: input.searchAds.skipped,
-        performance_weights: input.gsc?.strategyWeights?.reasons ?? [],
         trend_errors: input.trends?.errors ?? [],
         gsc: input.gsc ? "loaded" : "skipped",
       },
@@ -439,7 +444,6 @@ async function collectGscContext() {
     queryGsc({ startDate, endDate, dimensions: ["query"], rowLimit: 50 }),
     queryGsc({ startDate, endDate, dimensions: ["query", "page"], rowLimit: 100 }),
   ]);
-  const strategyWeights = buildStrategyWeights(pages);
   return {
     topPages: pages.slice(0, 20).map((p) => ({
       slug: (p.keys[0] ?? "").replace(/^https?:\/\/[^/]+/, ""),
@@ -463,47 +467,34 @@ async function collectGscContext() {
       ctr: row.ctr,
       position: row.position,
     })),
-    strategyWeights,
   };
-}
-
-function buildStrategyWeights(pages: Awaited<ReturnType<typeof queryGsc>>): StrategyPerformanceWeights {
-  const metas = db()
-    .prepare(
-      `SELECT p.tistory_url as url,
-              d.title,
-              t.opportunity_type as opportunityType,
-              t.opportunity_score as opportunityScore,
-              t.opportunity_signals as opportunitySignals,
-              t.competition_difficulty as competitionDifficulty
-       FROM posts p
-       JOIN drafts d ON d.id = p.draft_id
-       JOIN topics t ON t.id = d.topic_id
-       WHERE p.tistory_url IS NOT NULL AND p.tistory_url != ''
-         AND p.cancelled_at IS NULL`
-    )
-    .all() as StrategyPostMeta[];
-  const summary = summarizeStrategyPerformance(
-    metas,
-    pages.map((row) => ({
-      url: row.keys[0] ?? "",
-      clicks: row.clicks,
-      impressions: row.impressions,
-      ctr: row.ctr,
-      position: row.position,
-    }))
-  );
-  return deriveStrategyPerformanceWeights(summary);
 }
 
 const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBrand()}"의 콘텐츠 전략 담당자입니다.
 이 블로그는 "개발 경험은 없지만 IT/AI에 관심 많은 비개발자"를 주 독자로 합니다.
 
 ## 임무
-사용자가 제공하는 1) 기존 글 리스트, 2) 수익화 포트폴리오와 점수화된 기회 후보, 3) 외부 트렌드 데이터, 4) Google Search Console 성과 데이터를 분석해
-**다음에 발행할 신규 주제 후보**를 추천하세요.
+사용자가 제공하는 1) 외부 트렌드 데이터(뉴스·공식 발표·커뮤니티), 2) 점수화된 기회 후보와 포트폴리오,
+3) 기존 글 리스트(중복 회피용), 4) Google Search Console 데이터(보조 참고)를 분석해
+**지금 사람들이 관심 갖는 화제로 독자를 끌어올 신규 주제 후보**를 추천하세요.
 
 ## 추천 원칙
+0. **외부 트렌드 우선 · 후킹 (최우선)**:
+   이 블로그는 "예전에 잘 된 글의 인접 주제"만 반복하다 유입이 정체됐습니다
+   (예: 몇 년 전 유행한 오픈소스 얼굴 합성 도구 글 하나가 사용법·설치 오류·대안 비교로 계속 증식).
+   과거 검색 성과는 과거 수요입니다. 새 독자는 **지금 화제인 주제**로 들어옵니다.
+   - **배치의 절반 이상은 최근 7일 외부 트렌드(뉴스·공식 발표·커뮤니티)에 근거**해야 합니다.
+     rationale에 어느 헤드라인·발표가 근거인지 적으세요.
+   - 기존 글의 인접 확장(GSC 확장형)은 **배치의 15% 이하**. 그것도 지금 트렌드에서 살아 있는 주제만.
+   - **최근 트렌드에 안 보이는 옛 도구·옛 버전 주제는 GSC 노출이 커도 추천 금지.**
+   - 후킹 = 과장이 아니라 **"지금 나한테 해당된다"는 느낌**입니다. 강한 각:
+     · 새로 나온 것 + 나에게 의미: "제미나이 영상 생성이 무료로 풀렸다면 어디까지 되나"
+     · 바뀐 것 + 내 계정·요금·데이터 영향: "챗GPT에 광고가 붙으면 무료 사용자는 뭐가 달라지나"
+     · 화제의 기능 직접 켜기: "화제의 ○○ 기능, 한국 계정에서 켜는 법"
+     · 논란·뉴스의 핵심을 비개발자 눈높이로 판단: "○○ 논란, 내 대화 기록은 안전한가"
+   - 제목 앞쪽에 **새 이름·새 기능·바뀐 점**을 두세요. 뉴스 제목을 그대로 옮기지 말고
+     독자가 할 행동이나 판단으로 바꾸세요. 단순 뉴스 요약 ❌.
+
 1. **중복 회피 (필수)**: 기존 글과 같은 주제 ❌. 단, 다음은 ⭕:
    - 더 깊이 있는 심화 (예: "Claude Code 설치" 있음 → "Claude Code 설치 후 자주 막히는 5가지 에러")
    - 다른 주제와 연계·파생 (예: "Claude Code 설치" 있음 → "Claude Code vs Cursor 비교")
@@ -537,24 +528,9 @@ const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBra
    - "○○ 5분 입문", "○○이란", "○○ 한눈에 보기" 같은 일반 개요형은 **금지**합니다.
    **제목과 keyword는 사람이 실제 검색창에 입력할 문구에 가깝게** 만드세요.
 
-2-1. **좁은 주제 우선 (실측 8주 · 카테고리 전량 집계)**:
-   ⚠️ 아래 숫자는 일시적으로 튄 글 1편(하루 688클릭 스파이크)을 **제외한** 183편 기준입니다.
-   그 글 하나를 포함하면 그 글의 특성이 전체 전략처럼 보이는 착시가 생깁니다.
-
-   | 카테고리 | 글 수 | CTR | 평균 순위 |
-   |---|---|---|---|
-   | AI 도구 리뷰 | 17 | **10.2%** | 7.0위 |
-   | 컴퓨터 비전 | 12 | **9.6%** | 7.1위 |
-   | AI 활용 사례 | 23 | **7.5%** | 8.6위 |
-   | DevOps·인프라 | 14 | 6.7% | 8.1위 |
-   | 데이터베이스 | 11 | 6.1% | 7.2위 |
-   | Claude·Anthropic | 24 | 6.0% | 7.7위 |
-   | 프롬프트 엔지니어링 | 22 | 6.0% | 7.5위 |
-   | 개발 환경 | 15 | 5.0% | 7.5위 |
-   | 기술 뉴스 | 9 | 4.3% | 5.8위 |
-   | ChatGPT·OpenAI | 18 | **3.6%** | 7.4위 |
-
-   순위는 7~8위로 거의 같은데 CTR은 3배 차이납니다. 차이를 만드는 것은 **주제의 좁기**입니다.
+2-1. **좁은 주제 우선 (실측 8주)**:
+   순위가 비슷해도 CTR은 3배까지 차이납니다. 차이를 만드는 것은 **주제의 좁기**입니다.
+   트렌드 주제도 넓게 쓰면("○○ 공개") 언론·공식 페이지에 밀립니다 — 화제 속 **한 지점**을 잡으세요.
    - **잘 되는 쪽**: 좁고 구체적인 주제
      ("AI로 채용공고 크롤링하기" 노출 375 · **CTR 20.3%**, "Claude Code Permission denied 오류 해결법" 노출 319 · **CTR 15.0%**,
       "한국어 OCR 비교 — Tesseract·PaddleOCR·GPT-4V" 노출 1,173 · **CTR 13.9%**)
@@ -576,7 +552,7 @@ const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBra
    - ❌ 브랜드·서비스 이름이 keyword인데 searchIntent가 howto인 조합 (이름 검색 = navigational 의도)
    - ⭕ 브랜드 이름을 쓰려면 **그 도구를 쓰다 막히는 지점**을 주제로: "[도구] 로그인 안 될 때", "[도구] 무료로 어디까지 되나", "[도구] vs [경쟁도구] 어느 쪽이 싼가"
    - ⭕⭕ **가장 강한 형태 — 독자가 화면에서 본 문자열을 keyword로 씁니다.** 실측 CTR 최상위가 전부 이 형태입니다:
-     "챗지피티 이미지를 만들지 못했어요" 24.3%(순위 2.2위) / "gpt 이미지 생성 오류" 18.0% / "deepfacelab 사용법" 15.6%.
+     "챗지피티 이미지를 만들지 못했어요" 24.3%(순위 2.2위) / "gpt 이미지 생성 오류" 18.0%.
      에러 메시지·경고 문구를 **번역하거나 다듬지 말고 원문 그대로** keyword에 넣으세요.
    - reader_problem에 **독자가 이미 겪고 있는 곤란**이 적히지 않으면 그 주제는 버리세요.
      "○○를 알고 싶다", "○○가 궁금하다"는 문제가 아닙니다. "○○를 눌렀는데 아무 일도 안 일어난다"가 문제입니다.
@@ -585,14 +561,14 @@ const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBra
    한 배치가 특정 카테고리·도구에 몰리면 서로 검색 결과를 잡아먹고(cannibalization)
    블로그 전체가 한 주제에만 의존하게 됩니다. 한 글이 무너지면 유입 전체가 흔들립니다.
    - **한 배치에서 같은 도구·서비스 이름은 30% 이하.** ("Claude Code" 주제가 10개 중 3개를 넘지 않게)
-   - 위 표에서 CTR 높은 카테고리(도구 리뷰·컴퓨터 비전·활용 사례)에 **의식적으로 배분**하세요.
-     노출이 큰 카테고리가 아니라 **클릭이 나오는 카테고리**를 늘립니다.
 
-3. **데이터 기반 우선순위**:
-   - GSC에서 "노출은 많은데 글은 없는 검색어" → 즉시 글감
-   - GSC에서 "CTR 높은 글의 인접 주제" → 비슷한 주제 확장
-   - 트렌드에서 "한국 검색량 급상승" 또는 "글로벌 핫 토픽 + 한국 잠재 수요" → 시의성 글
-   - 트렌드 신호 강한 주제는 **선점 가치 ↑** (1주 안에 발행 권장)
+3. **데이터 우선순위 (위에서부터)**:
+   - 여러 헤드라인·출처가 같은 대상을 다룸(화제 헤드라인 N건, 교차 출처) → 최우선 선점 글감 (1주 안에 발행 권장)
+   - 국내 뉴스 헤드라인 → 한국 독자가 지금 접하는 화제. 비개발자 행동·판단 각으로 변환
+   - 공식 발표·GeekNews·Hacker News → 한국에 아직 설명이 적은 새 기능·새 도구 선점
+   - 네이버 검색량 상승 키워드 → 수요 확인용
+   - GSC 데이터 → **보조**. "노출은 많은데 대응 글이 없는 검색어"가 **지금 트렌드와도 겹칠 때만** 글감
+     (트렌드와 무관한 과거 검색어의 인접 확장은 하지 마세요)
 
 4. **시의성 검증 (필수)**:
    - 사용자가 제공하는 **오늘 날짜**를 기준으로 판단하세요. 당신의 학습 시점이 아닙니다.
@@ -609,7 +585,7 @@ const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBra
    - 예: 10개 추천 시 입문 6·중급 3·심화 1. 5개 추천 시 입문 3·중급 1~2·심화 0~1.
    - 비개발자 독자가 주 대상이므로 **입문 난이도를 가장 많이** 뽑고, 심화는 최소화합니다.
    - 추천 개수가 적어 정확히 안 떨어지면 **입문 쪽으로 반올림**하세요 (쉬운 글을 더 많이).
-    - 최소 1개는 시의성 강한 주제 포함 (단, 위 시의성 검증을 통과한 것만)
+   - 트렌드 주제도 입문 눈높이로 씁니다 — "새로 나온 ○○, 처음 켜보는 순서"처럼.
 
 6. **제목 다양성과 정직성 (필수)**:
    - 핵심 검색어를 앞쪽에 두고 한 제목은 검색 의도 하나만 약속하세요.
@@ -640,7 +616,7 @@ const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBra
   <freshness_class>breaking, event, versioned, seasonal, evergreen 중 하나</freshness_class>
   <expires_at>evergreen은 none, 나머지는 오늘 이후 ISO 날짜</expires_at>
   <evidence_required>발행 전 확인할 공식 가격·버전·날짜 등, 없으면 none</evidence_required>
-  <rationale>왜 이 주제를 추천하는지 1줄 (트렌드/GSC/심화 등 근거 명시)</rationale>
+  <rationale>왜 이 주제를 추천하는지 1줄 (근거가 된 트렌드 헤드라인·발표를 명시)</rationale>
 </topic>
 <topic>...</topic>`;
 
@@ -654,7 +630,6 @@ interface PromptInput {
     topPages: { slug: string; clicks: number; impressions: number; position: number }[];
     topQueries: { query: string; clicks: number; impressions: number; ctr: number; position: number }[];
     queryPages: { query: string; page: string; clicks: number; impressions: number; ctr: number; position: number }[];
-    strategyWeights: StrategyPerformanceWeights;
   } | null;
   opportunities: TopicOpportunity[];
   competition: SerpCompetition[];
@@ -665,6 +640,15 @@ interface PromptInput {
 function withBuffer(count: number): number {
   return count + Math.max(1, Math.ceil(count * 0.2));
 }
+
+const TREND_SOURCE_LABELS: Record<string, string> = {
+  news: "국내 뉴스 헤드라인 (Google News, 최근 3~7일)",
+  official: "공식 발표 (OpenAI·Anthropic·Google 등)",
+  google: "Google 한국 실시간 검색 트렌드",
+  naver: "네이버 검색량 신호",
+  geeknews: "GeekNews",
+  hackernews: "Hacker News",
+};
 
 function buildPrompt(input: PromptInput): string {
   const lines: string[] = [];
@@ -703,14 +687,26 @@ function buildPrompt(input: PromptInput): string {
 
   lines.push("");
   lines.push("---");
-  lines.push("## 1) 기존 글 리스트 (이것과 중복 ❌)");
-  if (input.existing.length === 0) {
-    lines.push("(없음)");
+  // 트렌드를 목표 바로 뒤에 둔다 — 기존 글·GSC를 먼저 보여주면 모델이 과거에 잘 된 주제의
+  // 인접 글로 기운다(2026-09-25: 몇 년 전 도구 글 하나의 파생 주제가 배치에 반복 등장).
+  lines.push("## 1) 외부 트렌드 — 최근 며칠 한국·글로벌 화제 (주제 선정의 1순위 근거)");
+  if (!input.trends || input.trends.items.length === 0) {
+    lines.push("(데이터 없음)");
   } else {
-    for (const t of input.existing) {
-      lines.push(`- [${t.category}] ${t.title}${t.keyword ? ` (kw: ${t.keyword})` : ""}`);
+    const bySource: Record<string, string[]> = {};
+    for (const t of input.trends.items) {
+      bySource[t.source] = bySource[t.source] || [];
+      bySource[t.source].push(`- ${t.text}${t.meta ? ` — ${t.meta}` : ""}`);
+    }
+    for (const [src, lst] of Object.entries(bySource)) {
+      lines.push(`### ${TREND_SOURCE_LABELS[src] ?? src}`);
+      // 국내 뉴스는 헤드라인이 곧 한국 독자의 관심사라 더 많이 보여준다.
+      lines.push(...lst.slice(0, src === "news" ? 30 : 20));
     }
   }
+  lines.push(
+    "→ 여러 헤드라인이 같은 대상을 다루면 지금 가장 뜨거운 화제입니다. 배치의 절반 이상을 여기서 뽑고, 뉴스 요약이 아니라 독자가 할 행동·판단으로 바꾸세요."
+  );
 
   lines.push("");
   lines.push("---");
@@ -719,7 +715,6 @@ function buildPrompt(input: PromptInput): string {
   lines.push(
     "→ 최종 추천은 위 비중에 가깝게 섞으세요. 단, 오늘 데이터에서 강한 신호가 있으면 해당 유형을 우선합니다."
   );
-
 
   lines.push("");
   lines.push("### 점수화된 기회 후보 (코드가 외부 데이터로 1차 산정)");
@@ -731,18 +726,6 @@ function buildPrompt(input: PromptInput): string {
         `- [${opportunityId(o)}] [${o.type}] score ${o.score} | ${o.seed} | ${o.reason} | signals: ${o.signals.join(",")}`
       );
     }
-  }
-
-  if (input.gsc?.strategyWeights.eligible && input.gsc.strategyWeights.reasons.length) {
-    lines.push("");
-    lines.push("### 기존 발행 성과 기반 가중치");
-    lines.push(...input.gsc.strategyWeights.reasons.map((reason) => `- ${reason}`));
-    lines.push("→ 성과가 좋은 유형·시그널은 우선하고, 성과가 낮은 유형은 더 구체적인 롱테일로 좁히세요.");
-  } else if (input.gsc?.strategyWeights.suppressionReason) {
-    lines.push("");
-    lines.push(`### 기존 발행 성과 가중치 보류`);
-    lines.push(`- ${input.gsc.strategyWeights.suppressionReason}`);
-    lines.push("→ 표본이 충분해질 때까지 성과 가중치를 적용하지 말고 현재 검색·트렌드 근거만 사용하세요.");
   }
 
   if (input.searchAds && input.searchAds.length > 0) {
@@ -773,24 +756,18 @@ function buildPrompt(input: PromptInput): string {
 
   lines.push("");
   lines.push("---");
-  lines.push("## 3) 외부 트렌드 (한국·글로벌 핫 토픽)");
-  if (!input.trends || input.trends.items.length === 0) {
-    lines.push("(데이터 없음)");
+  lines.push("## 3) 기존 글 리스트 (중복 회피용 — 이 목록의 인접 주제를 늘리라는 뜻이 아님)");
+  if (input.existing.length === 0) {
+    lines.push("(없음)");
   } else {
-    const bySource: Record<string, string[]> = {};
-    for (const t of input.trends.items) {
-      bySource[t.source] = bySource[t.source] || [];
-      bySource[t.source].push(`- ${t.text}${t.meta ? ` — ${t.meta}` : ""}`);
-    }
-    for (const [src, lst] of Object.entries(bySource)) {
-      lines.push(`### ${src}`);
-      lines.push(...lst.slice(0, 20));
+    for (const t of input.existing) {
+      lines.push(`- [${t.category}] ${t.title}${t.keyword ? ` (kw: ${t.keyword})` : ""}`);
     }
   }
 
   lines.push("");
   lines.push("---");
-  lines.push("## 4) Google Search Console 데이터 (최근 90일)");
+  lines.push("## 4) Google Search Console 데이터 (최근 90일, 보조 참고)");
   if (!input.gsc) {
     lines.push("(연결 안 됨 — 트렌드 데이터로만 판단)");
   } else {
@@ -817,7 +794,8 @@ function buildPrompt(input: PromptInput): string {
     }
     lines.push("");
     lines.push(
-      `→ 검색어와 노출 페이지가 어긋나면 신규 글감입니다. 검색어와 페이지가 잘 맞는데 CTR만 낮으면 신규 글보다 리라이트 성격이 강합니다.`
+      `→ 과거 수요입니다. 검색어와 노출 페이지가 어긋나고 **지금 트렌드와도 겹칠 때만** 신규 글감으로 쓰세요(배치의 15% 이하).` +
+        ` 검색어와 페이지가 잘 맞는데 CTR만 낮으면 신규 글보다 리라이트 성격이 강합니다.`
     );
   }
 

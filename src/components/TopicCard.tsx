@@ -18,9 +18,6 @@ export function TopicCard({
   onDelete,
   deleteBlockedReason,
   onRevert,
-  selectable,
-  selected,
-  onToggleSelect,
 }: {
   topic: TopicRow;
   creating: CreatingState | null;
@@ -30,17 +27,13 @@ export function TopicCard({
   onDelete?: () => void;
   deleteBlockedReason?: string;
   onRevert?: () => void;
-  selectable?: boolean;
-  selected?: boolean;
-  onToggleSelect?: () => void;
 }) {
   const style = categoryUiStyle(topic.category);
   return (
     <div
       className={cn(
         "group relative rounded-lg border border-l-4 bg-white p-3 shadow-sm transition hover:shadow-md dark:border-zinc-800 dark:bg-zinc-900",
-        style.cardBorder,
-        selected && "ring-2 ring-emerald-500"
+        style.cardBorder
       )}
     >
       {(onDelete || deleteBlockedReason) && !creating && (
@@ -55,15 +48,6 @@ export function TopicCard({
       )}
       <div className="flex items-start justify-between gap-2 pr-5">
         <h3 className="flex items-start gap-1.5 text-sm font-medium leading-snug text-zinc-900 dark:text-zinc-100">
-          {selectable && (
-            <input
-              type="checkbox"
-              checked={selected ?? false}
-              onChange={onToggleSelect}
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-emerald-600"
-              title="일괄 초안 생성 선택"
-            />
-          )}
           <span>
             {isNew && (
               <span className="mr-1.5 inline-flex items-center rounded-md bg-emerald-500 px-1.5 py-0.5 align-middle text-[9px] font-bold uppercase tracking-wider text-white">
@@ -89,6 +73,12 @@ export function TopicCard({
         <div className="mt-2 inline-flex rounded-md bg-red-100 px-2 py-0.5 text-[10px] font-semibold text-red-700 dark:bg-red-950 dark:text-red-200">
           만료된 후보 · 초안 생성 전 새로고침
         </div>
+      )}
+      {topic.pipeline_issue && !creating && (
+        <p className="mt-2 line-clamp-3 rounded-md bg-red-50 px-2 py-1 text-[11px] leading-relaxed text-red-700 dark:bg-red-950/50 dark:text-red-200" title={topic.pipeline_issue}>
+          {topic.status === "review" ? "발행대기 전환 보류: " : "생성 실패: "}
+          {topic.pipeline_issue}
+        </p>
       )}
       {topic.status === "scheduled" && topic.scheduled_at && (
         <div className="mt-2 flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-300">
@@ -438,7 +428,7 @@ function CardAction({
         onClick={onGenerate}
         className="inline-flex items-center gap-1 rounded-md bg-black px-2.5 py-1 text-[11px] font-medium text-white hover:bg-zinc-800 dark:bg-white dark:text-black"
       >
-        <Sparkles className="h-3 w-3" /> 초안 생성
+        <Sparkles className="h-3 w-3" /> {topic.pipeline_issue ? "다시 생성" : "초안 생성"}
       </button>
     );
   }
@@ -448,8 +438,9 @@ function CardAction({
       <Link
         href={`/edit/${topic.draft_id}`}
         className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
+        title="필수 항목을 채운 뒤 편집기에서 발행대기로 보내세요."
       >
-        <Pencil className="h-3 w-3" /> 검수
+        <Pencil className="h-3 w-3" /> 확인 필요
       </Link>
     );
   }
@@ -459,7 +450,7 @@ function CardAction({
       <Link
         href={`/edit/${topic.draft_id}`}
         className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-2.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-200 dark:bg-emerald-900/40 dark:text-emerald-200"
-        title="발행대기 — 메인의 '예약 발행 실행'으로 등록. 클릭하면 다시 검수."
+        title="발행대기 — 메인의 '예약 발행 실행'으로 등록. 클릭하면 내용 확인·수정."
       >
         <Pencil className="h-3 w-3" /> 발행대기
       </Link>

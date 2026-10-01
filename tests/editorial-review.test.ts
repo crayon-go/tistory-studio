@@ -306,4 +306,26 @@ describe("editorial model selection", () => {
     );
     assert.equal(selection.independenceMode, "independent_model");
   });
+
+  it("judges opaque profile ARNs by the model Bedrock actually served", async () => {
+    const opaque = "arn:aws:bedrock:ap-northeast-2:123456789012:application-inference-profile/";
+    const input = context("도구 선택 기준 안내", "선택 기준을 확인합니다.");
+    const run = (servedModelId: string) => runEditorialReview(
+      { ...input, context: { ...input.context, generationModelId: "claude-opus-5-5" } },
+      {
+        evaluate: async ({ modelId }) => {
+          assert.equal(modelId, `${opaque}reviewer`);
+          return { evaluation: normalizeEditorialEvaluation(parseEditorialEvaluation(pass)), servedModelId };
+        },
+        repair: async () => assert.fail("PASS must not repair"),
+        model: () => ({ modelId: `${opaque}reviewer`, independenceMode: "same_model_fresh_context" as const }),
+      }
+    );
+    const different = await run("claude-sonnet-5-5");
+    assert.equal(different.independenceMode, "independent_model");
+    assert.deepEqual(different.modelIdentity, {
+      status: "different_model", generationModelId: "claude-opus-5-5", reviewModelId: "claude-sonnet-5-5",
+    });
+    assert.equal((await run("claude-opus-5-5")).modelIdentity.status, "same_model");
+  });
 });

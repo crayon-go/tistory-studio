@@ -163,6 +163,12 @@ function classifyDialogRejection(messages: string[]): string | null {
   return null;
 }
 
+// 새 글 에디터의 서버 자동저장 복원 confirm("…에 저장된 글이 있습니다.\n이어서 작성하시겠습니까?").
+// 수락하면 이전 글의 제목·태그·이미지가 새 글에 섞인다.
+export function isAutosaveRestorePrompt(type: string, message: string): boolean {
+  return type === "confirm" && /저장된 글이 있습니다/.test(message) && /이어서 작성/.test(message);
+}
+
 // 캡차 감지 시 던지는 메시지. 발행이 확실히 안 됐으므로(rejected) uncertain이 아닌 failed로 분류된다.
 // 이 캡차는 계정에 걸린 서버 플래그(needCaptcha)의 결과이므로 재시도·설정 변경으로
 // 풀리지 않는다. 자세한 배경은 tistory-captcha-flag.ts 참고.
@@ -307,11 +313,16 @@ async function withTistoryEditor<T>(
     }
     page = await newStealthPage(context, { headless: !headful });
 
-    // 티스토리는 모드 전환·이탈 시 native confirm()을 띄운다 → 항상 수락.
+    // 티스토리는 모드 전환·이탈 시 native confirm()을 띄운다 → 기본은 수락.
     // 발행 클릭 후 한도 초과 같은 거부 alert도 여기로 오므로 메시지를 모아둔다.
     page.on("dialog", (dialog) => {
-      dialogMessages.push(dialog.message());
-      dialog.accept().catch(() => {});
+      const message = dialog.message();
+      dialogMessages.push(message);
+      const respond =
+        opts.restorePopup === "cancel" && isAutosaveRestorePrompt(dialog.type(), message)
+          ? dialog.dismiss()
+          : dialog.accept();
+      respond.catch(() => {});
     });
     const getDialogMessages = () => [...dialogMessages];
 

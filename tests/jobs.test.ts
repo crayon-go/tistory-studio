@@ -58,6 +58,17 @@ describe("durable job queue", () => {
     assert.equal(jobs.getJob(later.job.id)?.status, "pending");
   });
 
+  it("lets dedicated slots partition work by included and excluded types", () => {
+    const draft = jobs.enqueueJob("draft", null, { availableAtMs: 0 });
+    const publish = jobs.enqueueJob("publish.run", null, { availableAtMs: 0 });
+
+    const general = jobs.claimJob({ owner: "worker", excludeTypes: ["draft"], nowMs: 100, leaseMs: 50 });
+    assert.equal(general?.id, publish.job.id);
+    assert.equal(jobs.claimJob({ owner: "worker", excludeTypes: ["draft"], nowMs: 100, leaseMs: 50 }), null);
+    const slot = jobs.claimJob({ owner: "worker", types: ["draft"], nowMs: 100, leaseMs: 50 });
+    assert.equal(slot?.id, draft.job.id);
+  });
+
   it("heartbeats and progress renew only the current fenced lease", () => {
     const queued = jobs.enqueueJob("example", null, { availableAtMs: 0 });
     const claim = jobs.claimJob({ id: queued.job.id, owner: "worker", nowMs: 100, leaseMs: 50 });

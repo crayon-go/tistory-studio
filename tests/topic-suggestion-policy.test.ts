@@ -72,6 +72,33 @@ describe("topic suggestion policy", () => {
     assert.equal(result.items.filter((item) => item.opportunityId === "novel").length, 1);
   });
 
+  // 과거 검색 성과 확장형이 배치를 채우면 옛 주제의 인접 글만 반복된다(2026-09-25).
+  it("caps GSC-only suggestions at 20 percent of the batch", () => {
+    const gscOpportunity: TopicOpportunity = { seed: "옛 도구 사용법", type: "gsc_expand", score: 50, reason: "test", signals: ["gsc"] };
+    const trendOpportunity: TopicOpportunity = { seed: "새 AI 기능", type: "trend_fast", score: 60, reason: "test", signals: ["news"] };
+    const gscId = opportunityId(gscOpportunity);
+    const trendId = opportunityId(trendOpportunity);
+    const targets = new Map([[CATEGORY_OPTIONS[0], 5]]);
+    const candidates = [
+      suggestion({ title: "Cursor 자동완성 느릴 때 먼저 확인할 설정", keyword: "Cursor 자동완성", opportunityId: gscId }),
+      suggestion({ title: "Midjourney 이미지 비율, 원하는 크기로 바꾸는 법", keyword: "Midjourney 비율", opportunityId: gscId }),
+      suggestion({ title: "Copilot 제안이 안 뜰 때 볼 설정은 어디인가", keyword: "Copilot 제안", opportunityId: gscId }),
+      suggestion({ title: "Gemini 영상 생성 무료로 어디까지 되나", keyword: "Gemini 영상 생성", opportunityId: trendId }),
+      suggestion({ title: "ChatGPT 광고 도입 후 무료 사용자가 알아둘 점", keyword: "ChatGPT 광고", opportunityId: trendId }),
+      suggestion({ title: "NotebookLM 새 기능: 먼저 켜볼 설정 두 곳", keyword: "NotebookLM 새 기능", opportunityId: trendId }),
+      suggestion({ title: "Perplexity 브라우저 설치 후 처음 할 일", keyword: "Perplexity 브라우저", opportunityId: trendId }),
+      suggestion({ title: "DeepSeek 앱 쓰기 전 개인정보 설정 확인하기", keyword: "DeepSeek 개인정보", opportunityId: trendId }),
+    ];
+    const result = repairTopicSuggestions({
+      suggestions: candidates,
+      opportunities: [gscOpportunity, trendOpportunity],
+      categoryTargets: targets,
+      existing: [],
+    });
+    assert.equal(result.items.length, 5);
+    assert.equal(result.items.filter((item) => item.opportunityId === gscId).length, 1);
+  });
+
   it("blocks personalized YMYL topics but allows general privacy explainers", () => {
     assert.equal(isYmyTopic("AI로 건강검진 간수치 해석하고 치료 추천"), true);
     assert.equal(isYmyTopic("AI로 종목 추천받아 매수하는 방법"), true);

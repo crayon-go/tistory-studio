@@ -43,10 +43,10 @@ for (const method of ["evaluate", "repair"] as const) {
       assert.equal(requestSignal.aborted, false);
       assert.equal(options.maxRetries, 0);
       assert.ok(params.messages[0].content.includes(JSON.stringify(context.collectionErrors)));
-      return { stop_reason: stopReason, content: [{ type: "text", text: output }] };
+      return { model: "claude-sonnet-5-5", stop_reason: stopReason, content: [{ type: "text", text: output }] };
     });
     assert.deepEqual(await call(method, controller.signal), method === "evaluate"
-      ? parseEditorialEvaluation(evaluation)
+      ? { evaluation: parseEditorialEvaluation(evaluation), servedModelId: "claude-sonnet-5-5" }
       : { patches: parseEditorialPatches(patches), reasons: [] });
     assert.equal(requestSignal?.aborted, true);
     for (stopReason of ["max_tokens", "pause_turn", "refusal", "tool_use", null]) {

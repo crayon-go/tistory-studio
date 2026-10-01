@@ -3,14 +3,14 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { cn } from "@/lib/utils";
-import { CATEGORY_OPTIONS, categoryUiStyle, subCategory } from "@/lib/categories";
+import { categoryUiStyle, subCategory } from "@/lib/categories";
 import { HealthIndicator } from "@/components/HealthIndicator";
 import { TistorySessionControl } from "@/components/TistorySessionControl";
 import { TopicCard } from "@/components/TopicCard";
 import { PublishBar } from "@/components/PublishBar";
 import { StudioCommandCenter } from "@/components/StudioCommandCenter";
 import type { TopicRow, CreatingState } from "@/lib/topic-types";
-import type { DraftJobView } from "@/lib/draft-jobs";
+import { DRAFT_CONCURRENCY, type DraftJobView } from "@/lib/draft-jobs";
 import type { HealthResponse } from "@/lib/ops-types";
 import type { TopicSuggestJobView } from "@/lib/topic-suggest-jobs";
 import {
@@ -27,12 +27,10 @@ import {
   BarChart3,
   ChevronDown,
   ChevronRight,
-  RefreshCw,
   Activity,
   Wand2,
   Tags,
-  Sparkles,
-  Send,
+  X,
 } from "lucide-react";
 
 type Status = TopicRow["status"];
@@ -43,14 +41,14 @@ interface DraftWaiter {
   reject: (error: unknown) => void;
 }
 
-// '대기' 상태에 후보(queued) + 진행 중(drafting) + 검수 대기(review)를 통합 표시.
-// 한 번에 한 글씩 운영하므로 별도 컬럼 분리는 불필요.
-type Section = "candidates" | "ready" | "scheduled" | "published";
+// 새 주제 추천 → 초안 생성 → 발행대기는 worker가 자동으로 진행한다.
+// '생성 진행'에는 아직 발행대기에 오르지 못한 주제(생성 중·실패·확인 필요)만 모인다.
+type Section = "pipeline" | "ready" | "scheduled" | "published";
 
 const SECTIONS: { key: Section; title: string; defaultExpanded: boolean }[] = [
   { key: "ready", title: "🚀 발행대기", defaultExpanded: true },
+  { key: "pipeline", title: "⚙️ 생성 진행", defaultExpanded: true },
   { key: "scheduled", title: "🗓 예약 발행", defaultExpanded: true },
-  { key: "candidates", title: "📋 발행 후보", defaultExpanded: true },
   { key: "published", title: "✅ 발행 완료", defaultExpanded: false },
 ];
 
@@ -80,7 +78,7 @@ function sectionOf(status: Status): Section | null {
   if (status === "ready") return "ready";
   if (status === "scheduled") return "scheduled";
   if (status === "published") return "published";
-  if (ACTIVE_STATUSES.has(status)) return "candidates";
+  if (ACTIVE_STATUSES.has(status)) return "pipeline";
   return null; // archived
 }
 
@@ -113,7 +111,12 @@ function loadNewIds(): Set<number> {
 // 목표를 다 못 채워도 추천은 성공으로 커밋된다 — 부족분은 감추지 말고 원인까지 보여준다.
 function describeSuggestionOutcome(result: TopicSuggestJobView["result"]): string {
   if (!result) return "추천이 완료되었습니다.";
-  const base = `${result.added}개 추가, 중복 ${result.skipped_duplicates}개 제외`;
+  const drafts = result.drafts_enqueued
+    ? ` → 초안 ${result.drafts_enqueued}개 자동 생성 후 발행대기로 이동`
+    : result.added > 0
+      ? " · 수확 실험 중이라 초안은 자동 생성하지 않았습니다"
+      : "";
+  const base = `${result.added}개 추가, 중복 ${result.skipped_duplicates}개 제외${drafts}`;
   if (!result.shortfall) return base;
   const categories = (result.shortfall_categories ?? [])
     .map((row) => `${row.category.split("/").pop()} ${row.selected}/${row.target}`)
@@ -145,32 +148,9 @@ export default function Home() {
   const [suggestError, setSuggestError] = useState<string | null>(null);
   const [newIds, setNewIds] = useState<Set<number>>(loadNewIds);
   const newIdsRef = useRef<Set<number>>(loadNewIds());
-  // 발행 후보(queued) 다중 선택 — 일괄 초안 생성용
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
-  const [bulkRunning, setBulkRunning] = useState(false);
-  // 검수(review) 다중 선택 — 일괄 발행대기 전환용
-  const [selectedReviewIds, setSelectedReviewIds] = useState<Set<number>>(new Set());
-  const [bulkReadying, setBulkReadying] = useState(false);
+  const [cancellingAll, setCancellingAll] = useState(false);
   const suggestionActive = suggestJob?.status === "pending" || suggestJob?.status === "running";
   const suggesting = suggestionActive ? suggestJob.payload.category ?? "*" : null;
-
-  function toggleSelect(topicId: number) {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(topicId)) next.delete(topicId);
-      else next.add(topicId);
-      return next;
-    });
-  }
-
-  function toggleReviewSelect(topicId: number) {
-    setSelectedReviewIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(topicId)) next.delete(topicId);
-      else next.add(topicId);
-      return next;
-    });
-  }
 
   function updateCreating(
     topicId: number,
@@ -398,6 +378,8 @@ export default function Home() {
         handledSuggestJobsRef.current.add(job.id);
         if (job.result?.ids.length) markIdsAsNew(job.result.ids);
         await refreshTopicsRef.current();
+        // worker가 등록한 초안 작업의 진행 상황을 카드에 이어서 보여준다.
+        if (job.result?.drafts_enqueued) ensureDraftPolling();
       }
       saveSuggestJobId(null);
       return;
@@ -480,6 +462,8 @@ export default function Home() {
 
   async function suggestTopics(category: string | null) {
     if (suggestionActive) return;
+    // 추천이 끝나면 초안 생성까지 이어지므로 모델·이미지 상태를 먼저 확인한다.
+    if (!(await confirmHealthBeforeDraft())) return;
     setSuggestError(null);
     try {
       const queued = await enqueueTopicSuggest(category);
@@ -540,16 +524,6 @@ export default function Home() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message ?? data.error ?? `HTTP ${res.status}`);
       clearNewMark(topicId);
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        next.delete(topicId);
-        return next;
-      });
-      setSelectedReviewIds((prev) => {
-        const next = new Set(prev);
-        next.delete(topicId);
-        return next;
-      });
     } catch (err) {
       setTopics((current) => {
         if (current.some((topic) => topic.id === topicId)) return current;
@@ -584,25 +558,50 @@ export default function Home() {
     }
   }
 
-  async function cancelGeneration(topicId: number) {
-    const state = creatingMap.get(topicId);
-    if (!state || state.cancelRequested) return;
+  // 실패 시 오류 메시지를 돌려준다. 409(이미 끝난 작업)는 취소할 것이 없으므로 성공으로 본다.
+  async function requestDraftCancel(topicId: number, jobId: number): Promise<string | null> {
     updateCreating(topicId, (prev) => prev ? { ...prev, cancelRequested: true } : null);
     try {
-      const res = await fetch(`/api/draft/jobs/${state.jobId}`, { method: "DELETE" });
-      if (!res.ok) {
+      const res = await fetch(`/api/draft/jobs/${jobId}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 409) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error ?? `HTTP ${res.status}`);
       }
+      return null;
     } catch (error) {
       updateCreating(topicId, (prev) => prev ? { ...prev, cancelRequested: false } : null);
-      alert(`취소 실패: ${error instanceof Error ? error.message : String(error)}`);
+      return error instanceof Error ? error.message : String(error);
     }
   }
 
-  async function generateDraft(topicId: number, skipHealthCheck = false) {
+  async function cancelGeneration(topicId: number) {
+    const state = creatingMap.get(topicId);
+    if (!state || state.cancelRequested) return;
+    const error = await requestDraftCancel(topicId, state.jobId);
+    if (error) alert(`취소 실패: ${error}`);
+  }
+
+  // 대기·실행 중인 초안 작업을 모두 취소한다. 이미 만든 초안은 남고 주제는 다시 생성할 수 있다.
+  async function cancelAllGeneration() {
+    if (cancellingAll) return;
+    const targets = [...creatingMapRef.current.values()].filter((state) => !state.cancelRequested);
+    if (targets.length === 0) return;
+    if (!confirm(`진행 중인 초안 생성 ${targets.length}건을 모두 취소할까요?`)) return;
+    setCancellingAll(true);
+    try {
+      const errors = (
+        await Promise.all(targets.map((state) => requestDraftCancel(state.topicId, state.jobId)))
+      ).filter((error): error is string => error !== null);
+      if (errors.length > 0) alert(`${errors.length}건 취소 실패: ${errors[0]}`);
+    } finally {
+      setCancellingAll(false);
+    }
+  }
+
+  // 실패했거나 자동 진행 대상이 아니었던 주제를 다시 생성한다. 끝나면 worker가 발행대기로 올린다.
+  async function generateDraft(topicId: number) {
     if (creatingMap.has(topicId)) return;
-    if (!skipHealthCheck && !(await confirmHealthBeforeDraft())) return;
+    if (!(await confirmHealthBeforeDraft())) return;
     clearNewMark(topicId);
 
     const now0 = nowMs();
@@ -663,78 +662,12 @@ export default function Home() {
     }
   }
 
-  // 선택한 발행 후보들을 동시 2개씩 초안 생성 (간단한 동시성 풀).
-  async function generateSelected() {
-    if (bulkRunning) return;
-    // 선택된 것 중 실제 queued 상태이고 아직 생성 중이 아닌 것만
-    const queuedSel = topics.filter(
-      (t) => selectedIds.has(t.id) && t.status === "queued" && !t.is_stale && !creatingMap.has(t.id)
-    );
-    if (queuedSel.length === 0) return;
-
-    setBulkRunning(true);
-    if (!(await confirmHealthBeforeDraft())) {
-      setBulkRunning(false);
-      return;
-    }
-    const ids = queuedSel.map((t) => t.id);
-    setSelectedIds(new Set()); // 선택 해제 — 진행 상태는 카드에서 표시됨
-
-    const CONCURRENCY = 2;
-    let cursor = 0;
-    async function worker() {
-      while (cursor < ids.length) {
-        const id = ids[cursor++];
-        await generateDraft(id, true); // 완료(썸네일까지)될 때까지 대기 후 다음 것
-      }
-    }
-    try {
-      await Promise.all(
-        Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => worker())
-      );
-    } finally {
-      setBulkRunning(false);
-    }
-  }
-
-  // 선택한 검수(review) 글들을 일괄 발행대기(ready)로 전환.
-  async function readySelected() {
-    if (bulkReadying) return;
-    const reviewSel = topics.filter(
-      (t) => selectedReviewIds.has(t.id) && t.status === "review" && t.draft_id
-    );
-    if (reviewSel.length === 0) return;
-
-    setBulkReadying(true);
-    setSelectedReviewIds(new Set());
-    let failed = 0;
-    try {
-      for (const t of reviewSel) {
-        try {
-          const res = await fetch(`/api/publish/ready/${t.draft_id}`, { method: "POST" });
-          if (!res.ok) failed++;
-        } catch {
-          failed++;
-        }
-      }
-      await fetchTopics();
-      if (failed > 0) alert(`${failed}개는 발행대기 전환에 실패했습니다 (본문·대표이미지 확인).`);
-    } finally {
-      setBulkReadying(false);
-    }
-  }
-
   const grouped = useMemo(() => groupBySection(topics), [topics]);
-  // 현재 선택 가능한(queued) 후보 중 선택된 개수
-  const selectedQueuedCount = topics.filter(
-    (t) => selectedIds.has(t.id) && t.status === "queued"
-  ).length;
-  const queuedTopics = topics.filter((t) => t.status === "queued" && !t.is_stale);
-  // 검수(review) 글 + 선택 개수
+  // 자동 진행이 멈춰 사람이 봐야 하는 글: 필수 항목이 빠진 초안, 생성 실패·만료 후보.
   const reviewTopics = topics.filter((t) => t.status === "review");
-  const selectedReviewCount = topics.filter(
-    (t) => selectedReviewIds.has(t.id) && t.status === "review"
-  ).length;
+  const generatingCount = topics.filter((t) => t.status === "drafting" || t.status === "thumbnailing").length;
+  const runningCount = [...creatingMap.values()].filter((state) => state.status === "running").length;
+  const stuckCount = reviewTopics.length + topics.filter((t) => t.status === "queued").length;
 
   if (loading) {
     return <div className="p-8 text-zinc-500">불러오는 중...</div>;
@@ -742,7 +675,7 @@ export default function Home() {
 
   return (
     <div className="min-h-screen flex-1 bg-zinc-50 dark:bg-zinc-950">
-      <header className="border-b bg-white/90 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/90">
+      <header className="relative z-40 border-b bg-white/90 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/90">
         <div className="mx-auto flex max-w-7xl flex-col gap-4 px-5 py-5 sm:px-6 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <h1 className="text-2xl font-black tracking-tight text-zinc-950 dark:text-zinc-50">Tistory Studio</h1>
@@ -755,7 +688,7 @@ export default function Home() {
               onClick={() => suggestTopics(null)}
               disabled={suggesting !== null}
               className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
-              title="모든 카테고리에 신규 주제 추천 (트렌드·GSC 데이터 반영)"
+              title="전체 카테고리 신규 주제 추천 → 초안 생성 → 발행대기까지 자동 진행"
             >
               <Wand2
                 className={cn("h-3.5 w-3.5", suggesting === "*" && "animate-pulse")}
@@ -851,87 +784,29 @@ export default function Home() {
                 <span className="text-xs font-normal text-zinc-400">{itemCount}</span>
               </h2>
 
-              {/* 발행 후보 일괄 초안 생성 바 */}
-              {sec.key === "candidates" && queuedTopics.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-800/50">
-                  <label className="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-emerald-600"
-                      checked={
-                        selectedQueuedCount > 0 && selectedQueuedCount === queuedTopics.length
-                      }
-                      ref={(el) => {
-                        if (el)
-                          el.indeterminate =
-                            selectedQueuedCount > 0 &&
-                            selectedQueuedCount < queuedTopics.length;
-                      }}
-                      onChange={(e) => {
-                        if (e.target.checked)
-                          setSelectedIds(new Set(queuedTopics.map((t) => t.id)));
-                        else setSelectedIds(new Set());
-                      }}
-                    />
-                    전체 선택
-                  </label>
-                  <span className="text-zinc-400">
-                    {selectedQueuedCount > 0
-                      ? `${selectedQueuedCount}개 선택됨`
-                      : "후보를 선택해 한 번에 생성 (동시 2개씩)"}
+              {/* 자동 진행 현황 — 생성은 worker가 DRAFT_CONCURRENCY개씩 동시에 처리한다. */}
+              {sec.key === "pipeline" && itemCount > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-300">
+                  <span>
+                    {generatingCount > 0
+                      ? `초안 생성 ${generatingCount}개 남음 (동시 ${DRAFT_CONCURRENCY}개, 실행 중 ${runningCount}개) · 끝나면 발행대기로 자동 이동`
+                      : "진행 중인 생성 없음"}
+                    {stuckCount > 0 && (
+                      <span className="ml-1.5 font-medium text-red-600 dark:text-red-300">
+                        · 확인 필요 {stuckCount}개
+                      </span>
+                    )}
                   </span>
-                  <button
-                    onClick={generateSelected}
-                    disabled={selectedQueuedCount === 0 || bulkRunning}
-                    className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-black px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-40 dark:bg-white dark:text-black"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {bulkRunning
-                      ? "생성 중..."
-                      : `선택 ${selectedQueuedCount || ""}개 초안 생성`}
-                  </button>
-                </div>
-              )}
-
-              {/* 검수 일괄 발행대기 전환 바 */}
-              {sec.key === "candidates" && reviewTopics.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs dark:border-blue-900 dark:bg-blue-950/40">
-                  <label className="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-blue-600"
-                      checked={
-                        selectedReviewCount > 0 && selectedReviewCount === reviewTopics.length
-                      }
-                      ref={(el) => {
-                        if (el)
-                          el.indeterminate =
-                            selectedReviewCount > 0 &&
-                            selectedReviewCount < reviewTopics.length;
-                      }}
-                      onChange={(e) => {
-                        if (e.target.checked)
-                          setSelectedReviewIds(new Set(reviewTopics.map((t) => t.id)));
-                        else setSelectedReviewIds(new Set());
-                      }}
-                    />
-                    검수 전체 선택
-                  </label>
-                  <span className="text-zinc-400">
-                    {selectedReviewCount > 0
-                      ? `${selectedReviewCount}개 선택됨`
-                      : "검수 완료된 글을 한 번에 발행대기로"}
-                  </span>
-                  <button
-                    onClick={readySelected}
-                    disabled={selectedReviewCount === 0 || bulkReadying}
-                    className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    {bulkReadying
-                      ? "전환 중..."
-                      : `선택 ${selectedReviewCount || ""}개 발행대기로`}
-                  </button>
+                  {creatingMap.size > 0 && (
+                    <button
+                      onClick={cancelAllGeneration}
+                      disabled={cancellingAll}
+                      className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:bg-zinc-900 dark:text-red-300 dark:hover:bg-red-950"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      {cancellingAll ? "취소 중..." : "전체 취소"}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -941,7 +816,7 @@ export default function Home() {
                 </div>
               )}
 
-              {itemCount === 0 && sec.key !== "candidates" ? (
+              {itemCount === 0 ? (
                 <div className="rounded-lg border border-dashed border-zinc-300 px-3 py-6 text-center text-xs text-zinc-400 dark:border-zinc-700">
                   비어 있음
                 </div>
@@ -990,35 +865,10 @@ export default function Home() {
                             >
                               {g.items.length}
                             </span>
-                            {sec.key === "candidates" && (
-                              <button
-                                onClick={() => suggestTopics(g.category)}
-                                disabled={suggesting !== null}
-                                className={cn(
-                                  "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition disabled:opacity-50",
-                                  style.text,
-                                  "hover:bg-white/60 dark:hover:bg-black/30"
-                                )}
-                                title={`이 카테고리에 신규 주제 추천 (5개)`}
-                              >
-                                <RefreshCw
-                                  className={cn(
-                                    "h-3 w-3",
-                                    suggesting === g.category && "animate-spin"
-                                  )}
-                                />
-                                {suggesting === g.category ? "추천 중" : "새 주제 추천"}
-                              </button>
-                            )}
                           </div>
                         </div>
                         {!isCollapsed && (
                           <div className="grid grid-cols-1 gap-2 pl-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                            {g.items.length === 0 && sec.key === "candidates" ? (
-                              <div className="rounded-lg border border-dashed border-zinc-300 px-3 py-4 text-xs text-zinc-400 dark:border-zinc-700 sm:col-span-2 lg:col-span-3 xl:col-span-4">
-                                이 카테고리 후보가 없습니다. 오른쪽 `새 주제 추천` 버튼으로 후보를 추가하세요.
-                              </div>
-                            ) : null}
                             {g.items.map((t) => (
                               <TopicCard
                                 key={t.id}
@@ -1039,20 +889,6 @@ export default function Home() {
                                   t.status === "scheduled"
                                     ? () => revertSchedule(t.id, t.draft_id)
                                     : undefined
-                                }
-                                selectable={
-                                  (t.status === "queued" && !t.is_stale && !creatingMap.has(t.id)) ||
-                                  t.status === "review"
-                                }
-                                selected={
-                                  t.status === "review"
-                                    ? selectedReviewIds.has(t.id)
-                                    : selectedIds.has(t.id)
-                                }
-                                onToggleSelect={() =>
-                                  t.status === "review"
-                                    ? toggleReviewSelect(t.id)
-                                    : toggleSelect(t.id)
                                 }
                               />
                             ))}
@@ -1077,7 +913,7 @@ function groupBySection(
   const order: Record<Section, Map<string, TopicRow[]>> = {
     ready: new Map(),
     scheduled: new Map(),
-    candidates: new Map(),
+    pipeline: new Map(),
     published: new Map(),
   };
   for (const t of topics) {
@@ -1087,10 +923,7 @@ function groupBySection(
     if (!map.has(t.category)) map.set(t.category, []);
     map.get(t.category)!.push(t);
   }
-  for (const category of CATEGORY_OPTIONS) {
-    if (!order.candidates.has(category)) order.candidates.set(category, []);
-  }
-  // 섹션 안에서도 status 우선순위로 정렬: review > drafting > queued (한눈에 잡히도록)
+  // 섹션 안에서도 status 우선순위로 정렬: 확인 필요(review) > 생성 중 > 실패·만료(queued)
   const STATUS_RANK: Record<Status, number> = {
     review: 0,
     ready: 1,
@@ -1104,7 +937,7 @@ function groupBySection(
   const result: Record<Section, { category: string; items: TopicRow[] }[]> = {
     ready: [],
     scheduled: [],
-    candidates: [],
+    pipeline: [],
     published: [],
   };
   for (const sec of Object.keys(order) as Section[]) {

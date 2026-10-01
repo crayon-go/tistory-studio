@@ -76,6 +76,11 @@ export interface EditorialReviewResult {
   changed: boolean;
 }
 
+interface ServedEvaluation {
+  evaluation: EditorialEvaluation;
+  servedModelId: string;
+}
+
 export interface EditorialReviewDependencies {
   evaluate: (input: {
     content: RepairContent;
@@ -84,7 +89,7 @@ export interface EditorialReviewDependencies {
     independenceMode: EditorialIndependenceMode;
     sequence: 1 | 2;
     signal?: AbortSignal;
-  }) => Promise<string | EditorialEvaluation>;
+  }) => Promise<string | EditorialEvaluation | ServedEvaluation>;
   repair: (input: {
     content: RepairContent;
     context: EditorialContext;
@@ -103,7 +108,7 @@ export function editorialModelSelection(
   const namedModel = (id: string | null) => {
     const name = id?.trim().replace(/^arn:[^:]+:bedrock:[^:]*:[^:]*:(?:foundation-model|inference-profile)\//, "")
       .replace(/^(?:global|us|eu|apac)\./, "");
-    return name?.match(/^anthropic\.claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:-v\d+:\d+)?$/);
+    return name?.match(/^(?:anthropic\.)?claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:-v\d+:\d+)?$/);
   };
   const generator = namedModel(generationModelId);
   const reviewer = namedModel(modelId);
@@ -128,11 +133,15 @@ export async function runEditorialReview(
   const selection = editorialModelSelection(input.context.generationModelId, dependencies.model?.().modelId);
   const baselineAudit = deterministicAudit(input.content, input.context.evidenceBundle, input.context.collectionErrors);
   const reviewContext = { ...input.context, deterministicAudit: baselineAudit };
-  let initial = await safeEvaluate(input.content, reviewContext, 1, selection, input.signal, dependencies);
-  initial = enforceDeterministicBlocks(initial, baselineAudit);
+  const first = await safeEvaluate(input.content, reviewContext, 1, selection, input.signal, dependencies);
+  // Profile ARNs hide the model, so identity is judged from the model Bedrock actually served.
+  const reported = first.servedModelId
+    ? editorialModelSelection(input.context.generationModelId, first.servedModelId)
+    : selection;
+  const initial = enforceDeterministicBlocks(first.evaluation, baselineAudit);
   if (initial.verdict !== "REPAIRABLE") {
     return {
-      ...selection,
+      ...reported,
       initial,
       final: initial,
       initialContent: input.content,
@@ -207,7 +216,7 @@ export async function runEditorialReview(
 
   const candidateAudit = deterministicAudit(candidate, input.context.evidenceBundle, input.context.collectionErrors);
   const repairedContext = { ...input.context, deterministicAudit: candidateAudit };
-  let final = await safeEvaluate(candidate, repairedContext, 2, selection, input.signal, dependencies);
+  let final = (await safeEvaluate(candidate, repairedContext, 2, selection, input.signal, dependencies)).evaluation;
   if (final.verdict === "REPAIRABLE") {
     final = {
       ...final,
@@ -235,7 +244,7 @@ export async function runEditorialReview(
     };
   }
   return {
-    ...selection,
+    ...reported,
     initial,
     final,
     initialContent: input.content,
@@ -278,15 +287,16 @@ async function safeEvaluate(
   selection: { modelId: string; independenceMode: EditorialIndependenceMode },
   signal: AbortSignal | undefined,
   dependencies: EditorialReviewDependencies
-): Promise<EditorialEvaluation> {
+): Promise<{ evaluation: EditorialEvaluation; servedModelId?: string }> {
   try {
     const raw = await dependencies.evaluate({ content, context, sequence, signal, ...selection });
     signal?.throwIfAborted();
-    return typeof raw === "string" ? normalizeEditorialEvaluation(parseEditorialEvaluation(raw)) : raw;
+    if (typeof raw === "string") return { evaluation: normalizeEditorialEvaluation(parseEditorialEvaluation(raw)) };
+    return "servedModelId" in raw ? raw : { evaluation: raw };
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof Error && error.name === "TimeoutError") throw error;
-    return failClosedEditorialEvaluation(error);
+    return { evaluation: failClosedEditorialEvaluation(error) };
   }
 }
 
@@ -456,7 +466,7 @@ PASS는 독자가 안전하게 실행할 수 있고 근거·제목·대상 독�
 트러블슈팅은 진단 자체가 필요한 기능 제공자를 꺼버리는 경우를 반드시 점검합니다. 예를 들어 자동완성을 검사하면서 언어 확장도 끄는 Extension Bisect는 동일한 기준으로 단순 정상/실패를 판정할 수 없습니다. 필수 확장이 꺼진 경우의 중단 조건이나 대체 격리 절차가 없으면 verification_incomplete로 지적하세요. 자동완성 목록이 보인다는 사실과 필요한 언어의 메서드/속성 후보가 정상이라는 사실도 구분해야 하며, 단어/스니펫만 보이는 경우를 확인하지 않고 '큰 문제가 아니다'라고 안심시키면 원인 단정으로 지적하세요.
 반드시 <evaluation> 안에 JSON만 반환합니다. 형식: {"scores":{"taskCompletion":1,"factualDiscipline":1,"titleAlignment":1,"nonDeveloperFit":1,"naturalness":1,"structure":1},"findings":[{"code":"verification_incomplete","severity":"block","detail":"...","location":"..."}],"verdict":"PASS|REPAIRABLE|RESEARCH_REQUIRED|REJECTED","confidence":0.0}`;
 
-async function evaluateWithClaude(input: Parameters<EditorialReviewDependencies["evaluate"]>[0]): Promise<EditorialEvaluation> {
+async function evaluateWithClaude(input: Parameters<EditorialReviewDependencies["evaluate"]>[0]): Promise<ServedEvaluation> {
   const evidence = input.context.evidenceBundle.entries.map((entry) => `[${entry.type}:${entry.id}] ${entry.fact} (${entry.sourceUrl ?? entry.source})`).join("\n") || "(구조화 근거 없음)";
   const deterministic = JSON.stringify(input.context.deterministicAudit);
   return runModelRequest(async (signal) => {
@@ -467,7 +477,10 @@ async function evaluateWithClaude(input: Parameters<EditorialReviewDependencies[
       system: REVIEW_SYSTEM_PROMPT,
       messages: [{ role: "user", content: `독자: ${input.context.intendedReader}\n검색 의도: ${input.context.searchIntent}\n검토 순서: ${input.sequence}\n\n근거 번들:\n${evidence}\n\ncollection_errors (수집 실패는 확인 완료가 아님):\n${JSON.stringify(input.context.collectionErrors ?? null)}\n\n결정적 감사:\n${deterministic}\n\n<title>${input.content.title}</title>\n<meta>${input.content.metaDescription}</meta>\n<body>${input.content.bodyMd}</body>` }],
     }, { signal, maxRetries: 0 });
-    return normalizeEditorialEvaluation(parseEditorialEvaluation(completedModelText(response)));
+    return {
+      evaluation: normalizeEditorialEvaluation(parseEditorialEvaluation(completedModelText(response))),
+      servedModelId: response.model,
+    };
   }, { signal: input.signal });
 }
 

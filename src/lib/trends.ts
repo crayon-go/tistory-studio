@@ -8,7 +8,7 @@ const FETCH_TIMEOUT = 10_000;
 const NAVER_DATALAB_BATCH_SIZE = 5;
 
 export interface TrendItem {
-  source: "google" | "naver" | "hackernews" | "geeknews" | "official";
+  source: "news" | "google" | "naver" | "hackernews" | "geeknews" | "official";
   text: string; // 검색어/제목/요약 등 LLM이 읽을 텍스트
   meta?: string; // 부가 정보 (점수, 시간 등)
   url?: string;
@@ -72,6 +72,18 @@ export const OFFICIAL_TREND_FEEDS: OfficialTrendFeed[] = [
   { name: "Hugging Face", url: "https://huggingface.co/blog/feed.xml" },
 ];
 
+// Google 뉴스 한국판 검색 RSS — 국내 언론이 지금 다루는 AI 화제.
+// 2026-09-25 추가: 기존 소스만으로는 주제 후보 상위 40개가 전부 우리 GSC 검색어였다.
+// Google 트렌드 KR 일일 검색어는 연예·명절 위주라 전부 걸러지고, 네이버 데이터랩은 미리
+// 등록한 키워드의 상대 추이라 "새로 뜨는 것"을 못 찾는다. 뉴스 헤드라인이 비개발자가
+// 실제로 접하는 화제(신모델 공개, 무료로 풀린 기능, 정책 변화)를 가장 직접 보여준다.
+export const GOOGLE_NEWS_QUERIES = [
+  "챗GPT OR 제미나이 OR 클로드 when:3d",
+  "생성형 AI 출시 OR 공개 when:3d",
+  "AI 무료 기능 when:7d",
+  "AI 앱 OR AI 서비스 when:3d",
+];
+
 const CACHE_KEY = "trends:bundle";
 
 // 1시간 캐싱. 새로고침 클릭 시에만 갱신되므로 굳이 짧을 필요 없음.
@@ -89,6 +101,7 @@ export async function getTrends(force: boolean): Promise<TrendsBundle> {
   const all: TrendItem[] = [];
 
   const results = await Promise.allSettled([
+    fetchGoogleNews(),
     fetchGoogleTrends(),
     fetchNaverDataLab(),
     fetchHackerNews(),
@@ -96,7 +109,7 @@ export async function getTrends(force: boolean): Promise<TrendsBundle> {
     fetchOfficialFeeds(),
   ]);
 
-  const sources = ["google", "naver", "hackernews", "geeknews", "official"] as const;
+  const sources = ["news", "google", "naver", "hackernews", "geeknews", "official"] as const;
   results.forEach((r, i) => {
     if (r.status === "fulfilled") {
       all.push(...r.value);
@@ -193,6 +206,52 @@ function decodeHtmlText(value: string): string {
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .trim();
+}
+
+// 0) Google 뉴스 KR — 국내 언론의 최근 AI 헤드라인
+async function fetchGoogleNews(): Promise<TrendItem[]> {
+  const results = await Promise.allSettled(
+    GOOGLE_NEWS_QUERIES.map(async (query) => {
+      const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=ko&gl=KR&ceid=KR:ko`;
+      return googleNewsRssToTrendItems(await fetchText(url));
+    })
+  );
+  const out: TrendItem[] = [];
+  const seen = new Set<string>();
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      console.warn(`[trends] Google 뉴스 실패: ${GOOGLE_NEWS_QUERIES[index]}`, result.reason);
+      return;
+    }
+    for (const item of result.value) {
+      const key = item.text.replace(/[^0-9a-z가-힣]/gi, "").toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  });
+  if (out.length === 0 && results.every((result) => result.status === "rejected")) {
+    throw new Error("Google 뉴스 전체 실패");
+  }
+  return out.slice(0, 40);
+}
+
+export function googleNewsRssToTrendItems(xml: string, limit = 12): TrendItem[] {
+  return parseRss(xml)
+    .slice(0, limit)
+    .map((item) => {
+      // 제목 끝의 " - 매체명"은 주제가 아니라 출처다 — meta로 옮긴다.
+      const match = item.title.match(/^(.*\S)\s+-\s+([^-]{1,40})$/);
+      const text = (match ? match[1] : item.title).trim();
+      const publisher = match?.[2].trim();
+      return {
+        source: "news" as const,
+        text,
+        meta: [item.pubDate, publisher].filter(Boolean).join(" · ") || undefined,
+        url: item.link,
+      };
+    })
+    .filter((item) => item.text.length >= 8);
 }
 
 // 1) Google Trends — 한국 일일 인기 검색어 (공식 RSS)
@@ -303,8 +362,9 @@ export function naverResultToTrendItem(result: {
 
 // 3) Hacker News — RSS 기반 핫 글 (영어, 글로벌)
 async function fetchHackerNews(): Promise<TrendItem[]> {
-  const xml = await fetchText("https://hnrss.org/frontpage?points=200&count=30");
-  const items = parseRss(xml).slice(0, 25);
+  // points=200은 하루 1~2건만 남아 신호가 안 됐다(2026-09-25 실측 1건). 100이면 10건대.
+  const xml = await fetchText("https://hnrss.org/frontpage?points=100&count=50");
+  const items = parseRss(xml).slice(0, 40);
   // AI/LLM/dev 관련만 필터 (한국어 블로그 주제로 변환할 가치 있는 것)
   const KEYWORDS = /\b(AI|LLM|GPT|Claude|Gemini|Anthropic|OpenAI|Perplexity|Cursor|Copilot|MCP|RAG|agent|prompt|model|coding|developer|programmer|startup|dev tool|productivity)/i;
   return items
@@ -329,16 +389,23 @@ async function fetchGeekNews(): Promise<TrendItem[]> {
   }));
 }
 
-// 단순 RSS 파서. 외부 라이브러리 없이 정규식.
-function parseRss(xml: string): { title: string; link: string; pubDate?: string }[] {
+// 단순 RSS/Atom 파서. 외부 라이브러리 없이 정규식.
+// GeekNews가 Atom(<entry>, <link href>)으로 바뀐 뒤 <item>만 읽어 조용히 0건이었다(2026-09-25 발견).
+export function parseRss(xml: string): { title: string; link: string; pubDate?: string }[] {
   const items: { title: string; link: string; pubDate?: string }[] = [];
-  const itemMatches = xml.matchAll(/<item[\s\S]*?<\/item>/g);
-  for (const m of itemMatches) {
+  for (const m of xml.matchAll(/<item[\s>][\s\S]*?<\/item>/g)) {
     const block = m[0];
     const title = pickXml(block, "title");
     const link = pickXml(block, "link");
     const pubDate = pickXml(block, "pubDate");
     if (title) items.push({ title, link, pubDate });
+  }
+  for (const m of xml.matchAll(/<entry[\s>][\s\S]*?<\/entry>/g)) {
+    const block = m[0];
+    const title = pickXml(block, "title");
+    const link = block.match(/<link\b[^>]*\bhref=['"]([^'"]+)['"]/)?.[1] ?? "";
+    const pubDate = pickXml(block, "published") || pickXml(block, "updated");
+    if (title) items.push({ title, link: decodeXmlEntities(link), pubDate: pubDate || undefined });
   }
   return items;
 }

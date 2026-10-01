@@ -449,6 +449,50 @@ describe("draft worker handler", () => {
     ]);
   });
 
+  it("promotes a finished draft straight to ready without a review step", async () => {
+    const draftReady = await import("../src/lib/draft-ready");
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: Date.now(), leaseMs: 60_000 });
+    assert.ok(claim);
+    const deps = dependencies();
+    deps.generateThumbnails = async function* () {
+      yield { key: "main", status: "done" as const, candidate: testCandidate };
+    };
+    deps.promoteToReady = (draftId) => draftReady.promoteDraftToReady(dbMod.db(), draftId);
+    const result = await draftWorker.createDraftJobHandler(deps)({
+      job: claim,
+      payload: { topicId, expectedDraft: null },
+      signal: new AbortController().signal,
+      heartbeat: () => true,
+      progress: () => true,
+    }) as import("../src/lib/draft-jobs").DraftJobResult;
+    assert.equal(result.ready, true, result.readyBlocked);
+    const topic = dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string };
+    assert.equal(topic.status, "ready");
+  });
+
+  it("keeps a draft in review with the reason when a publish requirement is missing", async () => {
+    const draftReady = await import("../src/lib/draft-ready");
+    const topicId = insertTopic("drafting");
+    const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
+    const claim = jobs.claimJob({ id: queued.job.id, owner: "test", nowMs: Date.now(), leaseMs: 60_000 });
+    assert.ok(claim);
+    const deps = dependencies(); // main image generation fails
+    deps.promoteToReady = (draftId) => draftReady.promoteDraftToReady(dbMod.db(), draftId);
+    const result = await draftWorker.createDraftJobHandler(deps)({
+      job: claim,
+      payload: { topicId, expectedDraft: null },
+      signal: new AbortController().signal,
+      heartbeat: () => true,
+      progress: () => true,
+    }) as import("../src/lib/draft-jobs").DraftJobResult;
+    assert.equal(result.ready, false);
+    assert.match(result.readyBlocked ?? "", /대표 이미지/);
+    const topic = dbMod.db().prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string };
+    assert.equal(topic.status, "review");
+  });
+
   it("repairs a new draft before image generation so the image uses repaired content", async () => {
     const topicId = insertTopic("drafting");
     const queued = jobs.enqueueJob("draft", { topicId, expectedDraft: null }, { availableAtMs: 0 });
