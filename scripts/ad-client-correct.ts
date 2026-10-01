@@ -7,13 +7,19 @@ import { db, closeDb, getAdsenseConfig, dataDir } from "../src/lib/db";
 import { blogUrl } from "../src/lib/blog-url";
 import { enqueueJob, claimJob, heartbeatJob, completeJob, failJob, type ClaimedJob } from "../src/lib/jobs";
 import { correctPublishedPost, AdClientBrowserError } from "../src/lib/ad-client-browser";
-import { correctAdClient, extractPublishedBody, repairRenderedAltQuotes, SOURCE_AD_CLIENT, TARGET_AD_CLIENT, AD_SLOT } from "../src/lib/ad-client-correction";
+import { correctAdClient, extractPublishedBody, repairRenderedAltQuotes, SOURCE_AD_CLIENT, TARGET_AD_CLIENT, AD_SLOT, type AdClientCorrectionReport } from "../src/lib/ad-client-correction";
+
+type ManifestPage = { url: string; replacements?: number; error?: string };
 
 function arg(name: string) { return process.argv.find(a => a.startsWith(`--${name}=`))?.slice(name.length + 3); }
 const runDir = path.resolve(arg("run") ?? "");
 const apply = process.argv.includes("--apply");
 const only = arg("post");
-const limit = Number(arg("limit") ?? 1);
+// --posts=500,425 runs several posts in priority order; --parallel opens that many editors at once
+// so CAPTCHAs can be solved back to back. The batch holds tistory.write for its whole duration.
+const postList = arg("posts")?.split(",").map(s => s.trim()).filter(Boolean);
+const parallel = Number(arg("parallel") ?? 1);
+const limit = Number(arg("limit") ?? postList?.length ?? 1);
 // Single-post repair for image alts whose quotes broke the public HTML (and so the scan).
 const repairImageAlt = process.argv.includes("--repair-image-alt");
 const controller = new AbortController();
@@ -51,10 +57,16 @@ async function publicPost(url: string) {
 async function main() {
   if (!arg("run") || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error("Use --run=<scan directory> [--post=603] [--limit=1] [--apply]");
   if (repairImageAlt && !only) throw new Error("--repair-image-alt requires --post");
+  if (only && postList) throw new Error("Use either --post or --posts");
+  if (postList && !postList.every(p => /^[1-9]\d*$/.test(p))) throw new Error("--posts must be comma-separated post numbers");
+  if (!Number.isSafeInteger(parallel) || parallel < 1 || parallel > 15) throw new Error("--parallel must be between 1 and 15");
+  if (parallel > 1 && (!postList || !apply || process.argv.includes("--resume-unchanged"))) {
+    throw new Error("--parallel requires --posts and --apply, and cannot resume unresolved submissions");
+  }
   if (!runDir.startsWith(`${path.join(dataDir(), "ad-client-corrections")}${path.sep}`)) throw new Error("Unexpected archive directory");
   const manifest = JSON.parse(fs.readFileSync(path.join(runDir, "manifest.json"), "utf8")) as {
     blog: string; sourceClient: string; targetClient: string; slot: string;
-    pages: { url: string; replacements?: number; error?: string }[];
+    pages: ManifestPage[];
   };
   if (manifest.blog !== blogUrl().replace(/\/$/, "") || manifest.sourceClient !== SOURCE_AD_CLIENT ||
       manifest.targetClient !== TARGET_AD_CLIENT || manifest.slot !== AD_SLOT) throw new Error("Manifest scope mismatch");
@@ -62,7 +74,15 @@ async function main() {
     const config = getAdsenseConfig();
     if (config?.clientId !== TARGET_AD_CLIENT || config.slotId !== AD_SLOT) throw new Error("Configured AdSense pair changed");
   }
-  const selected = manifest.pages.filter(p => ((p.replacements ?? 0) > 0 || (repairImageAlt && p.error)) && (!only || new URL(p.url).pathname === `/${only}`));
+  const eligible = manifest.pages.filter(p => ((p.replacements ?? 0) > 0 || (repairImageAlt && p.error)) && (!only || new URL(p.url).pathname === `/${only}`));
+  // Keep the operator's --posts order (priority order), not manifest order.
+  const selected = postList
+    ? postList.map(p => {
+        const page = eligible.find(row => new URL(row.url).pathname === `/${p}`);
+        if (!page) throw new Error(`Post ${p} is not a correction target in this scan`);
+        return page;
+      })
+    : eligible;
   if (!selected.length) throw new Error("No matching correction targets");
   const resultsDir = path.join(runDir, "results");
   fs.mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
@@ -97,40 +117,32 @@ async function main() {
     console.log(JSON.stringify({ ...summary, pages: undefined, report: path.join(runDir, "results-summary.json") }, null, 2));
     return;
   }
-  let processed = 0;
-  for (const target of selected) {
-    controller.signal.throwIfAborted();
-    const postId = Number(new URL(target.url).pathname.slice(1));
-    if (!Number.isSafeInteger(postId) || postId <= 0) throw new Error("Numeric post URL required");
-    const journalPath = path.join(resultsDir, `${postId}.json`);
-    const previous = fs.existsSync(journalPath) ? JSON.parse(fs.readFileSync(journalPath, "utf8")) : null;
-    if (previous?.state === "verified") continue;
-    if (["submitting", "uncertain"].includes(previous?.state)) {
-      if (!only || !process.argv.includes("--resume-unchanged")) throw new Error(`Post ${postId} has unresolved submission; inspect before resuming`);
-      const current = await publicPost(target.url);
-      const prior = JSON.parse(fs.readFileSync(path.join(resultsDir, `${previous.attempt}.public-before.json`), "utf8"));
-      if (current.body !== prior.body || current.title !== prior.title) throw new Error("Public state changed; manual reconciliation required");
-      console.log(`${postId}: operator-assisted retry after confirming the prior browser is closed and public body is unchanged`);
-    }
-    if (processed++ >= limit) break;
-    const before = await publicPost(target.url);
-    const plan = correctAdClient(before.body);
-    if (!plan.ok) throw new Error(`Post ${postId}: ${plan.error}`);
-    if (!plan.replacements && !repairImageAlt) {
-      if (plan.alreadyCorrect < (target.replacements ?? 0)) throw new Error(`Post ${postId}: target ads disappeared`);
-      save(journalPath, { postId, url: target.url, state: "verified", reason: "already-correct", checkedAt: new Date().toISOString() });
-      console.log(`${postId}: already correct`);
-      continue;
-    }
-    if (!apply) { console.log(JSON.stringify({ postId, title: before.title, replacements: plan.replacements, mode: "dry-run" })); continue; }
+  const conn = db();
+  const owner = `${os.hostname()}:ad-correction:${process.pid}`;
+  // Parallel mode: one batch lease on tistory.write keeps the publish worker out for the whole run,
+  // and each post takes its own per-post lease so editors can be open at the same time.
+  const batch = parallel > 1 ? conn.transaction(() => {
+    const queued = enqueueJob("ad-client.correct-batch", { posts: postList, runDir }, { maxAttempts: 1, resourceKey: "tistory.write" });
+    const claimed = claimJob({ id: queued.job.id, owner, leaseMs: 60_000 });
+    if (!claimed) throw new Error("Another Tistory writer owns the lease; no edit started");
+    return claimed;
+  }).immediate() as ClaimedJob : null;
+  const batchTimer = batch && setInterval(() => {
+    try {
+      const state = heartbeatJob(batch.id, batch.lease_token);
+      if (!state.ok || state.cancelRequested) controller.abort("Batch lease lost or cancellation requested");
+    } catch { controller.abort("Batch heartbeat failed"); }
+  }, 1_000);
 
-    const conn = db();
+  async function applyCorrection(target: ManifestPage, postId: number, journalPath: string,
+    before: Awaited<ReturnType<typeof publicPost>>, plan: AdClientCorrectionReport) {
     const job = conn.transaction(() => {
       if (conn.prepare("SELECT 1 FROM rewrite_apply_attempts WHERE post_id = ? AND state IN ('submitting','uncertain')").get(String(postId))) {
         throw new Error(`Post ${postId} has unresolved rewrite`);
       }
-      const queued = enqueueJob("ad-client.correct", { postId, url: target.url, runDir }, { maxAttempts: 1, resourceKey: "tistory.write" });
-      const claimed = claimJob({ id: queued.job.id, owner: `${os.hostname()}:ad-correction:${process.pid}`, leaseMs: 60_000 });
+      const queued = enqueueJob("ad-client.correct", { postId, url: target.url, runDir },
+        { maxAttempts: 1, resourceKey: batch ? `ad-client.correct:${postId}` : "tistory.write" });
+      const claimed = claimJob({ id: queued.job.id, owner, leaseMs: 60_000 });
       if (!claimed) throw new Error("Another Tistory writer owns the lease; no edit started");
       return claimed;
     }).immediate() as ClaimedJob;
@@ -143,6 +155,9 @@ async function main() {
         if (!state.ok || state.cancelRequested) active.abort("Lease lost or cancellation requested");
       } catch { active.abort("Heartbeat failed"); }
     }, 1_000);
+    const leaseValid = (id: number, token: string) => conn.prepare(`SELECT 1 FROM jobs j JOIN job_resource_leases r ON r.job_id = j.id
+      WHERE j.id = ? AND j.lease_token = ? AND r.lease_token = ? AND j.status = 'running'
+      AND j.cancel_requested_at_ms IS NULL AND j.lease_expires_at_ms > ? AND r.lease_expires_at_ms > ?`).get(id, token, token, Date.now(), Date.now());
     const attempt = `${postId}-${randomUUID()}`;
     let submitted = false;
     const journal: Record<string, unknown> = { postId, url: target.url, jobId: job.id, attempt, state: "preparing", startedAt: new Date().toISOString(), replacements: plan.replacements, requestDispatched: false };
@@ -163,10 +178,8 @@ async function main() {
         onSubmissionStart: () => {
           conn.transaction(() => {
             active.signal.throwIfAborted();
-            const valid = conn.prepare(`SELECT 1 FROM jobs j JOIN job_resource_leases r ON r.job_id = j.id
-              WHERE j.id = ? AND j.lease_token = ? AND r.lease_token = ? AND j.status = 'running'
-              AND j.cancel_requested_at_ms IS NULL AND j.lease_expires_at_ms > ? AND r.lease_expires_at_ms > ?`).get(job.id, job.lease_token, job.lease_token, Date.now(), Date.now());
-            if (!valid) throw new Error("Submission lease invalid");
+            if (!leaseValid(job.id, job.lease_token)) throw new Error("Submission lease invalid");
+            if (batch && !leaseValid(batch.id, batch.lease_token)) throw new Error("Batch lease invalid");
             journal.state = "submitting";
             save(journalPath, journal);
             submitted = true;
@@ -178,6 +191,8 @@ async function main() {
           save(journalPath, journal);
         },
       });
+      // No PUT ever passed the route guard, so nothing was saved (usually an unsolved CAPTCHA timeout).
+      if (!journal.requestDispatched) throw new Error("Save request was never sent (CAPTCHA not solved within 5 minutes?); public post unchanged");
       let verified = false;
       for (let check = 0; check < 5; check++) {
         await new Promise(resolve => setTimeout(resolve, 2_000));
@@ -209,7 +224,69 @@ async function main() {
       clearInterval(timer);
       controller.signal.removeEventListener("abort", abort);
     }
-    await new Promise(resolve => setTimeout(resolve, 2_000));
+  }
+
+  const pending: Parameters<typeof applyCorrection>[] = [];
+  try {
+    let processed = 0;
+    for (const target of selected) {
+      controller.signal.throwIfAborted();
+      const postId = Number(new URL(target.url).pathname.slice(1));
+      if (!Number.isSafeInteger(postId) || postId <= 0) throw new Error("Numeric post URL required");
+      const journalPath = path.join(resultsDir, `${postId}.json`);
+      const previous = fs.existsSync(journalPath) ? JSON.parse(fs.readFileSync(journalPath, "utf8")) : null;
+      if (previous?.state === "verified") continue;
+      if (["submitting", "uncertain"].includes(previous?.state)) {
+        if (!only || !process.argv.includes("--resume-unchanged")) throw new Error(`Post ${postId} has unresolved submission; inspect before resuming`);
+        const current = await publicPost(target.url);
+        const prior = JSON.parse(fs.readFileSync(path.join(resultsDir, `${previous.attempt}.public-before.json`), "utf8"));
+        if (current.body !== prior.body || current.title !== prior.title) throw new Error("Public state changed; manual reconciliation required");
+        console.log(`${postId}: operator-assisted retry after confirming the prior browser is closed and public body is unchanged`);
+      }
+      if (processed++ >= limit) break;
+      const before = await publicPost(target.url);
+      const plan = correctAdClient(before.body);
+      if (!plan.ok) throw new Error(`Post ${postId}: ${plan.error}`);
+      if (!plan.replacements && !repairImageAlt) {
+        if (plan.alreadyCorrect < (target.replacements ?? 0)) throw new Error(`Post ${postId}: target ads disappeared`);
+        save(journalPath, { postId, url: target.url, state: "verified", reason: "already-correct", checkedAt: new Date().toISOString() });
+        console.log(`${postId}: already correct`);
+        continue;
+      }
+      if (!apply) { console.log(JSON.stringify({ postId, title: before.title, replacements: plan.replacements, mode: "dry-run" })); continue; }
+      if (batch) { pending.push([target, postId, journalPath, before, plan]); continue; }
+      await applyCorrection(target, postId, journalPath, before, plan);
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+    }
+    if (!batch) return;
+
+    // Each editor runs independently; one failure does not stop the others. Launches are staggered
+    // so the browsers do not hit the editor at the same instant.
+    const outcomes: { postId: number; ok: boolean; error?: string }[] = [];
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(parallel, pending.length) }, async (_, lane) => {
+      await new Promise(resolve => setTimeout(resolve, lane * 2_000));
+      while (next < pending.length && !controller.signal.aborted) {
+        const work = pending[next++];
+        try {
+          await applyCorrection(...work);
+          outcomes.push({ postId: work[1], ok: true });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(`${work[1]}: FAILED ${message}`);
+          outcomes.push({ postId: work[1], ok: false, error: message });
+        }
+      }
+    }));
+    const failed = outcomes.filter(row => !row.ok);
+    console.log(JSON.stringify({ verified: outcomes.filter(row => row.ok).map(row => row.postId), failed }, null, 2));
+    if (!completeJob(batch.id, batch.lease_token, { outcomes })) throw new Error("Batch completion lease lost");
+    if (failed.length) process.exitCode = 1;
+  } catch (error) {
+    if (batch) failJob(batch.id, batch.lease_token, error instanceof Error ? error.message : String(error), { retryable: false });
+    throw error;
+  } finally {
+    if (batchTimer) clearInterval(batchTimer);
   }
 }
 

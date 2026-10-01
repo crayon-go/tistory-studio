@@ -286,7 +286,9 @@ export async function correctPublishedPost(params: CorrectPublishedPostParams): 
       if (isAllowedHtmlModeDialog(dialog.type(), dialog.message(), switching)) {
         void dialog.accept().catch(() => { fault = "HTML mode confirmation failed."; });
       } else {
-        fault = "Unexpected dialog dismissed; unknown drafts are never restored.";
+        // Keep an earlier fault (e.g. a blocked write) — the dialog is usually its consequence.
+        // Record the dialog type only; dialog text is never exposed.
+        fault ??= `Unexpected ${dialog.type()} dialog dismissed; unknown drafts are never restored.`;
         void dialog.dismiss().catch(() => {}).finally(() => { void browser?.close().catch(() => {}); });
       }
     });
