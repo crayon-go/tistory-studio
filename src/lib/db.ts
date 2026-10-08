@@ -104,6 +104,18 @@ export function migrateDatabase(d: Database.Database) {
       fetched_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
+    -- 블로그에 실제로 공개된 글 전체 (사이트맵 기준). topics/posts에는 이 도구 도입 전
+    -- 글이 없어서, 중복 판정·내부 링크가 블로그의 대부분을 모른 채 돌았다.
+    CREATE TABLE IF NOT EXISTS blog_posts (
+      url TEXT PRIMARY KEY,
+      title TEXT,
+      category TEXT,
+      tags TEXT,
+      published_at TEXT,
+      body_chars INTEGER,
+      fetched_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT,

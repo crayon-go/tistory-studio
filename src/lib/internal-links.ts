@@ -1,5 +1,6 @@
 import { db } from "./db";
 import { blogUrl } from "./blog-url";
+import { listBlogIndex } from "./blog-index";
 import {
   normalizedLinkUrl,
   stripRelatedPostsSection,
@@ -8,7 +9,12 @@ import {
   type LinkSourceRow,
 } from "./content-analysis";
 
+// 링크할 만한 본문 길이 — 2026-05 이전 옛 글은 중앙값 421자라 독자를 보내도 얻을 게 없다.
+const MIN_LINK_TARGET_CHARS = 1500;
+
 // 발행 완료 + URL이 확보된 글 목록 (내부 링크 소스).
+// 이 도구로 만든 글(posts) + 블로그 색인의 기술 글. 색인이 없으면 유입 상위 글 대부분이
+// 이 도구 도입 전 글이라 새 글에서 한 번도 링크되지 않는다.
 // excludeDraftId가 있으면 해당 초안은 제외.
 export function publishedLinkSources(excludeDraftId?: number): LinkSourceRow[] {
   let origin: string;
@@ -30,7 +36,16 @@ export function publishedLinkSources(excludeDraftId?: number): LinkSourceRow[] {
        ORDER BY d.updated_at DESC, d.id DESC`
     )
     .all(excludeDraftId ?? -1) as LinkSourceRow[];
-  return rows.filter((row) => {
+  // 제외할 초안이 이미 발행됐다면 색인에도 그 글이 있다 — 자기 자신을 링크하지 않게 같이 뺀다.
+  const own = db()
+    .prepare("SELECT tistory_url FROM posts WHERE draft_id = ? AND tistory_url IS NOT NULL")
+    .all(excludeDraftId ?? -1) as { tistory_url: string }[];
+  const known = new Set([...rows, ...own].map((row) => normalizedLinkUrl(row.tistory_url)));
+  const indexed: LinkSourceRow[] = listBlogIndex({ techOnly: true })
+    .filter((post) => post.bodyChars === null || post.bodyChars >= MIN_LINK_TARGET_CHARS)
+    .filter((post) => !known.has(normalizedLinkUrl(post.url)))
+    .map((post) => ({ title: post.title, category: post.category, keyword: null, tistory_url: post.url }));
+  return [...rows, ...indexed].filter((row) => {
     const value = normalizedLinkUrl(row.tistory_url);
     if (!value) return false;
     const url = new URL(value);

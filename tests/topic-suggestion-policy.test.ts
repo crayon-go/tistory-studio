@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { CATEGORY_OPTIONS } from "../src/lib/categories";
-import { semanticTopicIdentity } from "../src/lib/topic-dedupe";
+import { findOwnedQuery, ownedQueriesFromGsc, semanticTopicIdentity } from "../src/lib/topic-dedupe";
 import {
   buildCategoryAllocation,
   isTopicExpired,
@@ -70,6 +70,41 @@ describe("topic suggestion policy", () => {
     const result = repairTopicSuggestions({ suggestions: candidates, opportunities: [opportunity], categoryTargets: targets, existing: [] });
     assert.equal(result.items.length, 5);
     assert.equal(result.items.filter((item) => item.opportunityId === "novel").length, 1);
+  });
+
+  // 우리 글이 이미 상위에 있는 검색어로 새 글을 쓰면 순위를 나눠 먹는다(2026-10 /488 ↔ /628).
+  it("drops suggestions whose keyword is already owned by a top-10 page", () => {
+    const owned = ownedQueriesFromGsc([
+      { query: "제 쪽 오류로 인해 이미지를 생성하지 못했습니다.", page: "https://example.tistory.com/m/488", impressions: 674, position: 1.6 },
+      { query: "제 쪽 오류로 인해 이미지를 생성하지 못했습니다.", page: "https://example.tistory.com/379", impressions: 459, position: 5.2 },
+      { query: "chatgpt 요금제", page: "https://example.tistory.com/337#plus", impressions: 1360, position: 8.7 },
+      // 10위 밖이거나 노출이 적으면 아직 잡고 있는 검색어가 아니다.
+      { query: "claude code 한글 깨짐", page: "https://example.tistory.com/376", impressions: 87, position: 14.2 },
+      { query: "gemini 영상 생성", page: "https://example.tistory.com/500", impressions: 12, position: 3 },
+    ]);
+    assert.deepEqual(owned.map((item) => [item.query, item.page]), [
+      ["chatgpt 요금제", "https://example.tistory.com/337"],
+      ["제 쪽 오류로 인해 이미지를 생성하지 못했습니다.", "https://example.tistory.com/488"],
+    ]);
+    assert.equal(findOwnedQuery({ title: "x", keyword: "제 쪽 오류로 인해 이미지를 생성하지 못했습니다" }, owned)?.page, "https://example.tistory.com/488");
+    assert.equal(findOwnedQuery({ title: "ChatGPT 요금제 비교: 내 사용량이면 어느 쪽인가", keyword: null }, owned)?.query, "chatgpt 요금제");
+    assert.equal(findOwnedQuery({ title: "x", keyword: "chatgpt 요금제 비교 2026" }, owned)?.query, "chatgpt 요금제");
+    // 의도를 바꾸는 꼬리가 붙으면 다른 검색어다.
+    assert.equal(findOwnedQuery({ title: "x", keyword: "chatgpt 요금제 환불" }, owned), null);
+    assert.equal(findOwnedQuery({ title: "x", keyword: "claude code 한글 깨짐" }, owned), null);
+
+    const targets = new Map([[CATEGORY_OPTIONS[0], 1]]);
+    const result = repairTopicSuggestions({
+      suggestions: [
+        suggestion({ title: "\"제 쪽 오류로 인해 이미지를 생성하지 못했습니다\" 점검 순서", keyword: "제 쪽 오류로 인해 이미지를 생성하지 못했습니다" }),
+        suggestion({ title: "Claude Code 한글이 깨질 때 터미널에서 볼 설정", keyword: "claude code 한글 깨짐" }),
+      ],
+      opportunities: [opportunity],
+      categoryTargets: targets,
+      existing: [],
+      ownedQueries: owned,
+    });
+    assert.deepEqual(result.items.map((item) => item.keyword), ["claude code 한글 깨짐"]);
   });
 
   // 과거 검색 성과 확장형이 배치를 채우면 옛 주제의 인접 글만 반복된다(2026-09-25).
@@ -304,5 +339,26 @@ describe("topic suggestion policy", () => {
       categoryTargets: new Map([[CATEGORY_OPTIONS[0], 1]]),
       existing: [],
     }), /계약 불충족/);
+  });
+
+  // 경험 창작이 금지라 "후기"는 본문이 지킬 수 없는 약속이다. 리뷰가 소재인 주제는 별개다.
+  it("rejects experience-promising review titles but keeps reviews as a subject", () => {
+    const run = (title: string) => repairTopicSuggestions({
+      suggestions: [suggestion({ title })],
+      opportunities: [opportunity],
+      categoryTargets: new Map([[CATEGORY_OPTIONS[0], 1]]),
+      existing: [],
+    });
+    assert.throws(() => run("Claude Code 한 달 사용 후기, 비개발자에게 맞을까"), /계약 불충족/);
+    assert.throws(() => run("Claude Code 솔직 리뷰: 무료 플랜으로 되는 것"), /계약 불충족/);
+    assert.equal(run("배달앱 악평 리뷰 답글, Claude에게 맡기는 순서").items.length, 1);
+  });
+
+  // 비중은 실측 성과를 따른다 — 성과 최하위 카테고리가 최대 비중이던 배분을 되돌리지 않게 고정한다.
+  it("weights the batch toward categories that actually earn clicks", () => {
+    const allocation = buildCategoryAllocation(null, 3);
+    const get = (category: string) => allocation.get(category) ?? 0;
+    assert.ok(get("AI & LLM/ChatGPT · OpenAI") > get("AI & LLM/AI 활용 사례"));
+    assert.ok(get("개발 & 기술/개발 환경") > get("AI & LLM/AI 도구 리뷰"));
   });
 });

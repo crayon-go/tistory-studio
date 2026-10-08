@@ -63,11 +63,46 @@ export function composePublishMarkdown(
   const metaUsed =
     meta.length >= CONTENT_POLICY.meta.publishMinChars &&
     meta.length <= CONTENT_POLICY.meta.maxChars &&
-    !body.trimStart().startsWith(meta.slice(0, 20));
+    !body.trimStart().startsWith(meta.slice(0, 20)) &&
+    !restatesLead(meta, body);
   return {
     markdown: metaUsed ? `${meta}\n\n${body}` : body,
     body,
     meta,
     metaUsed,
   };
+}
+
+// 메타를 첫 문단으로 붙이면 본문 리드가 같은 답을 한 번 더 말하는 경우가 많았다.
+// 앞 20자 비교로는 못 잡는다 — 모델이 같은 내용을 다른 어순으로 다시 쓴다. 2026-10 점검:
+// 발행 글 46편의 첫 두 문단이 같은 말을 반복했고, 그중엔 클릭 1위 글도 있었다(검색 설명에도 그대로 노출).
+// 메타 글자쌍의 절반 이상이 본문 첫 문단에 있으면 리드가 이미 그 역할을 하므로 메타를 붙이지 않는다.
+const LEAD_RESTATEMENT_RATIO = 0.5;
+
+function restatesLead(meta: string, body: string): boolean {
+  const lead = firstProseParagraph(body);
+  if (!lead) return false;
+  const grams = (value: string) => {
+    const compact = value.replace(/[*_`\[\]()]/g, "").replace(/\s+/g, "");
+    const set = new Set<string>();
+    for (let i = 0; i < compact.length - 1; i++) set.add(compact.slice(i, i + 2));
+    return set;
+  };
+  const metaGrams = grams(meta);
+  const leadGrams = grams(lead);
+  if (metaGrams.size === 0) return false;
+  let shared = 0;
+  for (const gram of metaGrams) if (leadGrams.has(gram)) shared++;
+  return shared / metaGrams.size >= LEAD_RESTATEMENT_RATIO;
+}
+
+function firstProseParagraph(body: string): string | null {
+  for (const block of body.split(/\n\s*\n/)) {
+    const text = block.trim();
+    if (!text) continue;
+    // 헤딩·목록·표·인용·코드·이미지로 시작하면 리드 문단이 아니다.
+    if (/^(?:#|[-*+]\s|\d+[.)]\s|\||>|```|~~~|!\[)/.test(text)) return null;
+    return text;
+  }
+  return null;
 }

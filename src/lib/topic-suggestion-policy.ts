@@ -1,7 +1,9 @@
 import { CATEGORY_OPTIONS } from "./categories";
 import {
   analyzeTopicSimilarity,
+  findOwnedQuery,
   semanticTopicIdentity,
+  type OwnedQuery,
   type TopicIdentity,
 } from "./topic-dedupe";
 import type { TopicOpportunity } from "./topic-strategy";
@@ -57,20 +59,25 @@ export interface TopicSuggestionRepairResult {
 // 넘기면 받고 부족분을 보고하며, 미달일 때만 예외로 올려 원인을 보여준다.
 const MIN_FILL_RATIO = 0.6;
 
+// 2026-10-09 재배분 — 예전 비중은 성과와 거꾸로였다(실측 2026-05~09 발행 글, 글당 30일 클릭 중앙값):
+// ChatGPT 30.0 / 개발 환경 7.8 / Claude 2.7 / AI 도구 리뷰 1.4 / AI 활용 사례 0.8 인데
+// 비중은 활용 사례 20 · 도구 리뷰 16이 최대였다. 구글 기준도 같은 방향이다 — "사이트에 주된 초점이
+// 있는가"(Creating helpful content), 리뷰는 직접 써본 증거가 필요하다(Write high quality reviews).
+// 이 파이프라인은 경험 창작을 금지하므로 리뷰형 비중이 클수록 불리하다.
 const CATEGORY_WEIGHTS: Record<(typeof CATEGORY_OPTIONS)[number], number> = {
-  "AI & LLM/Claude · Anthropic": 13,
-  "AI & LLM/ChatGPT · OpenAI": 13,
-  "AI & LLM/프롬프트 엔지니어링": 10,
-  "AI & LLM/AI 도구 리뷰": 16,
-  "AI & LLM/AI 활용 사례": 20,
-  "개발 & 기술/개발 환경": 8,
-  "개발 & 기술/DevOps · 인프라": 3,
-  "개발 & 기술/데이터베이스": 3,
-  "개발 & 기술/컴퓨터 비전": 3,
-  "개발 & 기술/로보틱스": 2,
+  "AI & LLM/Claude · Anthropic": 16,
+  "AI & LLM/ChatGPT · OpenAI": 22,
+  "AI & LLM/프롬프트 엔지니어링": 7,
+  "AI & LLM/AI 도구 리뷰": 9,
+  "AI & LLM/AI 활용 사례": 10,
+  "개발 & 기술/개발 환경": 14,
+  "개발 & 기술/DevOps · 인프라": 5,
+  "개발 & 기술/데이터베이스": 4,
+  "개발 & 기술/컴퓨터 비전": 4,
+  "개발 & 기술/로보틱스": 1,
   "개발 & 기술/기타 언어": 2,
-  "IT 트렌드 & 뉴스/기술 뉴스": 5,
-  "IT 트렌드 & 뉴스/컨퍼런스 · 행사": 2,
+  "IT 트렌드 & 뉴스/기술 뉴스": 3,
+  "IT 트렌드 & 뉴스/컨퍼런스 · 행사": 3,
 };
 
 const YMYL_PATTERNS = [
@@ -82,8 +89,10 @@ const YMYL_PATTERNS = [
   /(?:주가|코인|가상자산|부동산|환율|시세).*(?:예측|전망)/i,
 ];
 
+// "후기·사용 리뷰"는 직접 써본 경험을 약속한다("배달앱 리뷰 답글"처럼 리뷰가 소재인 주제는 허용). 이 파이프라인은 AUTHOR_EVIDENCE 없이 경험을 쓰지 않으므로
+// 제목이 본문보다 큰 약속을 하게 되고, 구글 리뷰 기준(직접 경험의 증거)도 충족할 수 없다.
 const UNSUPPORTED_PROMISE_RE =
-  /(?:직접\s*(?:써|해|만들|비교)|실측|측정해봤|넣어봤|사용해봤|테스트해봤|성공한|합격한|수익\s*\d|\d+%\s*(?:절감|향상|상승))/i;
+  /(?:직접\s*(?:써|해|만들|비교)|실측|측정해봤|넣어봤|사용해봤|테스트해봤|성공한|합격한|후기|(?:사용|솔직|실사용|내돈내산)\s*리뷰|수익\s*\d|\d+%\s*(?:절감|향상|상승))/i;
 const CLICKBAIT_RE = /(?:완벽|무조건|최강|충격|미쳤|대박)/i;
 const SEARCH_INTENTS = new Set(["troubleshoot", "howto", "compare", "pricing", "explain", "timely"]);
 
@@ -129,6 +138,7 @@ const REJECTION_LABELS: Record<string, string> = {
   unsupported_promise_or_clickbait: "과장/미검증 표현",
   title_length: "제목 길이 위반(18~55자)",
   duplicate_vs_existing: "기존 글과 중복",
+  query_owned: "이미 상위 노출 중인 검색어",
   novel_cap: "novel 비중 초과(20%)",
   dash_cap: "대시(—) 제목 비중 초과(35%)",
   numeric_hook_cap: "숫자 훅 비중 초과(20%)",
@@ -193,6 +203,8 @@ export function repairTopicSuggestions(input: {
   opportunities: TopicOpportunity[];
   categoryTargets: Map<string, number>;
   existing: TopicIdentity[];
+  /** 우리 글이 이미 10위 안에 있는 검색어 — 같은 검색어의 새 글은 순위를 나눠 먹으므로 버린다. */
+  ownedQueries?: OwnedQuery[];
   now?: Date;
 }): TopicSuggestionRepairResult {
   const now = input.now ?? new Date();
@@ -219,6 +231,11 @@ export function repairTopicSuggestions(input: {
       const duplicate = isHardDuplicate(suggestion, input.existing);
       if (duplicate) countDropped("duplicate_vs_existing", suggestion.category);
       return !duplicate;
+    })
+    .filter(({ suggestion }) => {
+      const owned = findOwnedQuery(suggestion, input.ownedQueries ?? []);
+      if (owned) countDropped("query_owned", suggestion.category);
+      return !owned;
     })
     .sort((a, b) => titlePreference(a.suggestion.title) - titlePreference(b.suggestion.title) || a.index - b.index);
 

@@ -24,6 +24,8 @@ import {
 } from "@/lib/topic-suggestion-policy";
 import { fetchNaverSerpCompetition, type SerpCompetition } from "@/lib/serp-competition";
 import { fetchNaverSearchAdKeywords } from "@/lib/naver-search-ad";
+import { listBlogIndex, syncBlogIndex, type BlogIndexRow } from "@/lib/blog-index";
+import { ownedQueriesFromGsc, type OwnedQuery } from "@/lib/topic-dedupe";
 import { NonRetryableJobError, type JobHandler, type JobHandlerContext } from "@/lib/job-worker";
 import {
   TOPIC_SUGGEST_JOB_TYPE,
@@ -58,6 +60,8 @@ export interface TopicSuggestWorkerDependencies {
   ) => ReturnType<typeof fetchNaverSearchAdKeywords>;
   generate: (prompt: string, signal: AbortSignal, onText: (chars: number) => void) => Promise<GeneratedSuggestions>;
   usage: typeof recordUsage;
+  /** 블로그에 공개된 기술 글 전체 (중복 판정용). 없으면 이 도구로 만든 주제만 비교한다. */
+  blogIndex?: (signal: AbortSignal) => Promise<BlogIndexRow[]>;
   /** 추천 커밋과 같은 트랜잭션에서 새 주제의 초안 작업을 등록한다. 없으면 queued로 남는다. */
   enqueueDrafts?: (conn: ReturnType<typeof db>, topicIds: number[]) => number;
 }
@@ -71,6 +75,11 @@ function enqueueSuggestedDrafts(conn: ReturnType<typeof db>, topicIds: number[])
 export const defaultTopicSuggestWorkerDependencies: TopicSuggestWorkerDependencies = {
   trends: () => getTrends(false),
   gsc: () => collectGscContext(),
+  // 동기화가 실패해도 지난번 색인으로 판정한다 — 색인이 없을 때보다 낫다.
+  blogIndex: async (signal) => {
+    await syncBlogIndex({ signal }).catch(() => null);
+    return listBlogIndex({ techOnly: true });
+  },
   competition: (keywords) => fetchNaverSerpCompetition(keywords, { limit: 8 }),
   searchAds: (keywords) => fetchNaverSearchAdKeywords(keywords, { limit: 15 }),
   generate: generateSuggestions,
@@ -100,12 +109,14 @@ async function handleTopicSuggestJob(
   publishProgress(context, 5, "기존 주제 확인", "collecting");
 
   // 1. 컨텍스트 수집
-  const existing = collectExistingTopics();
-  const [trends, gsc] = await Promise.all([
+  const [trends, gsc, blogPosts] = await Promise.all([
     dependencies.trends(context.signal).catch(() => null),
     dependencies.gsc(context.signal).catch(() => null),
+    dependencies.blogIndex?.(context.signal).catch(() => []) ?? Promise.resolve([]),
   ]);
   active(context);
+  const existing = mergeExistingTopics(collectExistingTopics(), blogPosts);
+  const ownedQueries = gsc?.ownedQueries ?? [];
   publishProgress(context, 30, "트렌드와 검색 성과 분석", "collecting");
   const rawOpportunities = buildTopicOpportunities({
     existing,
@@ -154,6 +165,7 @@ async function handleTopicSuggestJob(
     existing,
     trends,
     gsc,
+    ownedQueries,
     opportunities,
     competition: competition.items,
     searchAds: searchAds.items,
@@ -175,6 +187,7 @@ async function handleTopicSuggestJob(
     opportunities,
     categoryTargets,
     existing,
+    ownedQueries,
   });
   const suggestions = repaired.items;
 
@@ -434,17 +447,41 @@ function collectExistingTopics(): { title: string; category: string; keyword: st
     .all() as { title: string; category: string; keyword: string | null }[];
 }
 
+// 이 도구로 만든 주제 + 블로그에 공개된 글. 같은 글이 양쪽에 있으면 topics 쪽(keyword 보유)을 남긴다.
+function mergeExistingTopics(
+  topics: { title: string; category: string; keyword: string | null }[],
+  blogPosts: BlogIndexRow[]
+): { title: string; category: string; keyword: string | null }[] {
+  const key = (title: string) => title.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const seen = new Set(topics.map((topic) => key(topic.title)));
+  const extra = blogPosts
+    .filter((post) => !seen.has(key(post.title)))
+    .map((post) => ({ title: post.title, category: post.category, keyword: null }));
+  return [...topics, ...extra];
+}
+
 // GSC 컨텍스트: 최근 90일 노출·클릭 상위 페이지 + 검색어
 async function collectGscContext() {
   if (!gscAuthorized()) return null;
   const startDate = daysAgo(92);
   const endDate = daysAgo(2);
+  // 검색어×페이지는 소유 검색어 판정용으로 넉넉히 받는다. 기회 후보·프롬프트에는 상위 40개만 쓴다
+  // (5,000행을 기회 후보로 넣으면 과거 검색어 확장이 배치를 덮는다 — 2026-09-25 결정과 반대).
   const [pages, queries, queryPages] = await Promise.all([
     queryGsc({ startDate, endDate, dimensions: ["page"], rowLimit: 1000 }),
     queryGsc({ startDate, endDate, dimensions: ["query"], rowLimit: 50 }),
-    queryGsc({ startDate, endDate, dimensions: ["query", "page"], rowLimit: 100 }),
+    queryGsc({ startDate, endDate, dimensions: ["query", "page"], rowLimit: 5000 }),
   ]);
+  const ownedQueries: OwnedQuery[] = ownedQueriesFromGsc(
+    queryPages.map((row) => ({
+      query: row.keys[0] ?? "",
+      page: row.keys[1] ?? "",
+      impressions: row.impressions,
+      position: row.position,
+    }))
+  );
   return {
+    ownedQueries,
     topPages: pages.slice(0, 20).map((p) => ({
       slug: (p.keys[0] ?? "").replace(/^https?:\/\/[^/]+/, ""),
       clicks: p.clicks,
@@ -494,8 +531,13 @@ const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBra
      · 논란·뉴스의 핵심을 비개발자 눈높이로 판단: "○○ 논란, 내 대화 기록은 안전한가"
    - 제목 앞쪽에 **새 이름·새 기능·바뀐 점**을 두세요. 뉴스 제목을 그대로 옮기지 말고
      독자가 할 행동이나 판단으로 바꾸세요. 단순 뉴스 요약 ❌.
+   - ⚠️ **"화제라서" 쓰는 글은 금지.** 구글은 "기존 독자를 위해서가 아니라 단지 트렌드라서 쓰는가",
+     "많은 주제를 대량으로 만들어 일부라도 걸리길 바라는가"를 검색엔진 우선 콘텐츠의 경고 신호로 봅니다
+     (Google Search Central, Creating helpful content). 트렌드 주제는 **이 블로그의 독자(AI 도구를 쓰는 비개발자)가
+     이미 쓰는 도구·서비스에 생긴 변화**일 때만 냅니다. 이 블로그와 무관한 화제(일반 IT 기업 실적·인사·주가 등)는 ❌.
 
-1. **중복 회피 (필수)**: 기존 글과 같은 주제 ❌. 단, 다음은 ⭕:
+1. **중복 회피 (필수)**: 기존 글과 같은 주제 ❌. 기존 글 리스트는 블로그에 공개된 글 전체이고,
+   "이미 우리 글이 검색 10위 안에 있는 검색어" 목록과 사실상 같은 keyword는 코드가 자동으로 버립니다. 단, 다음은 ⭕:
    - 더 깊이 있는 심화 (예: "Claude Code 설치" 있음 → "Claude Code 설치 후 자주 막히는 5가지 에러")
    - 다른 주제와 연계·파생 (예: "Claude Code 설치" 있음 → "Claude Code vs Cursor 비교")
    - 시의성·최신성 (예: 신모델 출시, 새 기능 발표)
@@ -506,53 +548,46 @@ const SUGGESTION_SYSTEM = `당신은 한국어 IT/AI 기술 블로그 "${blogBra
    - 일반적인 AI 안전·개인정보·보안·정책 변화 설명은 허용.
    - 실제 검증 자료가 제공되지 않았으므로 제목에 "직접 해봄", "실측", "테스트해봄", "성공", 구체적인 절감률·수익률을 약속하지 마세요.
 
-2. **주제 유형 비중 (실측 189편 · 스파이크 글 1편 제외)**:
-   ⚠️ 먼저 알아둘 것: **유형만으로는 성과가 갈리지 않습니다.** 실측 중위 CTR을 보면
-   증상·오류 5.7% / 사용법·설정 4.6% / 비교·선택 3.8%로 차이가 작습니다.
-   "문제 해결형이 제일 잘 된다"는 건 스파이크 글 1편이 만든 착시였습니다(그 글을 빼면 6.1%).
-   유형을 고르는 것보다 **주제를 좁히는 것**(아래 2-1)이 3배 큰 레버입니다.
+2. **주제 유형 비중 (실측 2026-05~09 발행 323편, GSC 90일)**:
+   **유형이 성과를 가릅니다.** 글 하나가 30일에 받는 클릭의 중앙값:
 
-   | 제목 유형 | 글 수 | 중위 CTR |
-   |---|---|---|
-   | 증상·오류 ("○○ 안 될 때") | 24 | 5.7% |
-   | 사용법·설정 | 43 | 4.6% |
-   | 비교·선택 (A vs B) | 31 | 3.8% |
-   | 정리·개요 ("○○ 정리") | 30 | **2.8%** |
-   | 가격·한도 ("○○ 요금 비교") | 11 | **2.1%** |
+   | 제목 유형 | 글 수 | 30일 클릭 중앙값 | 클릭 0 비율 |
+   |---|---|---|---|
+   | 증상·오류 ("○○ 안 될 때", 에러 문구) | 52 | **7.9** | **10%** |
+   | 비교·선택 (A vs B) | 33 | 3.2 | 27% |
+   | 사용법·설정 | 69 | 2.1 | 19% |
+   | 정리·일정 ("○○ 정리") | 56 | 1.8 | 18% |
+   | 가격·한도·무료 범위 | 43 | 1.3 | 23% |
+   | 개요·소개 | 70 | 0.9 | 27% |
 
-   - 위 4개 유형(증상·오류 / 사용법·설정 / 비교·선택 / 좁은 판단 질문)을 **골고루** 섞으세요.
-     한 유형이 배치의 40%를 넘지 않게 합니다. 유형 편중은 목록에서 기계처럼 보이게 만듭니다.
-   - **"정리·일정형"과 "요금제 비교형"은 20% 이하로 제한합니다.** 실측 최하위 두 유형입니다.
+   - **증상·오류형을 배치의 40~50%로** 잡으세요. 중앙값이 다른 유형의 3~4배이고 묻히는 글이 가장 적습니다.
+     트렌드 주제도 이 각으로 바꿀 수 있습니다: "새 기능 ○○가 안 보일 때", "○○ 업데이트 후 생긴 오류".
+   - 나머지(비교·선택 / 사용법·설정 / 좁은 판단 질문)는 섞되 한 유형이 40%를 넘지 않게 합니다.
+   - **"정리·일정형"과 "가격·한도형"은 20% 이하.** 가격·한도형은 평균만 높습니다 — 크게 터진 2편
+     (요금제 비교, 이미지 생성 한도)이 평균을 끌어올렸고, 나머지 대부분은 묻혔습니다.
      정보를 모아놓기만 하는 글은 공식 페이지·대형 사이트가 이깁니다.
      ❌ "○○ 가격 정리" → ⭕ "○○ 무료 플랜으로 어디까지 되나" (같은 소재, 판단을 도와주는 각)
-   - "○○ 5분 입문", "○○이란", "○○ 한눈에 보기" 같은 일반 개요형은 **금지**합니다.
+   - "○○ 5분 입문", "○○이란", "○○ 한눈에 보기" 같은 일반 개요형은 **금지**합니다. 실측 최하위입니다.
    **제목과 keyword는 사람이 실제 검색창에 입력할 문구에 가깝게** 만드세요.
 
-2-1. **좁은 주제 우선 (실측 8주)**:
-   순위가 비슷해도 CTR은 3배까지 차이납니다. 차이를 만드는 것은 **주제의 좁기**입니다.
+2-1. **좁은 검색어 우선 (실측 GSC 90일)**:
+   순위가 비슷해도 CTR은 수십 배 차이납니다. 차이를 만드는 것은 **검색어의 좁기**입니다.
    트렌드 주제도 넓게 쓰면("○○ 공개") 언론·공식 페이지에 밀립니다 — 화제 속 **한 지점**을 잡으세요.
-   - **잘 되는 쪽**: 좁고 구체적인 주제
-     ("AI로 채용공고 크롤링하기" 노출 375 · **CTR 20.3%**, "Claude Code Permission denied 오류 해결법" 노출 319 · **CTR 15.0%**,
-      "한국어 OCR 비교 — Tesseract·PaddleOCR·GPT-4V" 노출 1,173 · **CTR 13.9%**)
-   - **안 되는 쪽**: 대형 사이트·공식 문서와 정면 경쟁하는 넓은 주제
-     ("ChatGPT 무료 vs Plus vs Pro 요금제 비교" 노출 4,390 · **CTR 2.5%**, "ChatGPT API 가격 완전정리" 노출 1,716 · **CTR 3.8%**)
-   - **노출 크기에 속지 마세요.** 채용공고 글은 노출 375로 76클릭, 요금제 글은 노출 4,390으로 109클릭입니다.
-     **노출은 12배인데 클릭은 1.4배.** 큰 키워드는 노출만 받아오고 클릭은 공식 페이지가 가져갑니다.
-   - **같은 유형이어도 구체성이 갈랐습니다.** "Claude Code Permission denied 오류 해결법" 15.0% vs
-     "ChatGPT 로그인 안 될 때 원인별 해결법 총정리" **3.0%** — 앞은 독자가 화면에서 본 문자열을 그대로 담았고,
-     뒤는 "총정리"로 뭉갰습니다.
-   - ChatGPT·OpenAI 같은 초대형 브랜드 주제를 낼 때는 **반드시 좁은 각**을 붙이세요.
+   - **같은 서비스, 같은 블로그인데**: "챗지피티 이미지 생성 오류" CTR **19.6%**(2.2위) vs "챗지피티 이미지" **0.1%**(8.4위).
+     "gpt 요금제 비교" 6.5%(4.1위) vs "챗지피티 요금제" 0.9%(6.9위).
+   - 넓은 검색어는 노출만 받아오고 클릭은 공식 페이지·대형 사이트가 가져갑니다.
+     ChatGPT·OpenAI 같은 초대형 브랜드 주제를 낼 때는 **반드시 좁은 각**을 붙이세요.
      ❌ "ChatGPT 요금제 비교" → ⭕ "ChatGPT 무료 플랜으로 이미지 몇 장까지 되나"
 
-2-2. **검색 의도 불일치 금지 (실측 실패 사례)**:
-   "아고다스캐너" 계열 검색어 — 우리 순위 **3.6~4.8위**인데 **CTR 0.5~1.5%**입니다.
-   노출을 합치면 **1만 건이 넘는데 클릭은 100건 남짓**, 거의 전부 낭비입니다.
-   ("chatgpt 요금제"도 같은 패턴: 노출 453 · 순위 8.9위 · **CTR 0.4%**)
+2-2. **검색 의도 불일치 금지 (실측)**:
+   "아고다스캐너" — 우리 순위 **3.5위**인데 **CTR 1.9%**(노출 1.6만). 같은 순위대 다른 검색어의 절반도 안 됩니다.
+   ("chatgpt 요금제"도 같은 패턴: 8.7위 · **CTR 0.6%**)
    원인: **도구·서비스 이름만 검색한 사람은 그 서비스로 바로 가고 싶은 것**이지 설명을 원하지 않습니다.
    - ❌ 브랜드·서비스 이름이 keyword인데 searchIntent가 howto인 조합 (이름 검색 = navigational 의도)
    - ⭕ 브랜드 이름을 쓰려면 **그 도구를 쓰다 막히는 지점**을 주제로: "[도구] 로그인 안 될 때", "[도구] 무료로 어디까지 되나", "[도구] vs [경쟁도구] 어느 쪽이 싼가"
    - ⭕⭕ **가장 강한 형태 — 독자가 화면에서 본 문자열을 keyword로 씁니다.** 실측 CTR 최상위가 전부 이 형태입니다:
-     "챗지피티 이미지를 만들지 못했어요" 24.3%(순위 2.2위) / "gpt 이미지 생성 오류" 18.0%.
+     "죄송합니다. 해당 프롬프트는 당사 콘텐츠 정책을 위반할 수 있습니다" **29.0%**(3.3위),
+     "죄송합니다. 생성한 이미지가 잠재적인 사기 또는 스캠 활동과 관련된…" **22.7%**, "gpt 이미지 생성 오류" 19.2%.
      에러 메시지·경고 문구를 **번역하거나 다듬지 말고 원문 그대로** keyword에 넣으세요.
    - reader_problem에 **독자가 이미 겪고 있는 곤란**이 적히지 않으면 그 주제는 버리세요.
      "○○를 알고 싶다", "○○가 궁금하다"는 문제가 아닙니다. "○○를 눌렀는데 아무 일도 안 일어난다"가 문제입니다.
@@ -631,6 +666,7 @@ interface PromptInput {
     topQueries: { query: string; clicks: number; impressions: number; ctr: number; position: number }[];
     queryPages: { query: string; page: string; clicks: number; impressions: number; ctr: number; position: number }[];
   } | null;
+  ownedQueries?: OwnedQuery[];
   opportunities: TopicOpportunity[];
   competition: SerpCompetition[];
   searchAds?: { keyword: string; monthlySearches: number; competition: string | null; bid: number | null }[];
@@ -763,6 +799,20 @@ function buildPrompt(input: PromptInput): string {
     for (const t of input.existing) {
       lines.push(`- [${t.category}] ${t.title}${t.keyword ? ` (kw: ${t.keyword})` : ""}`);
     }
+  }
+
+  if (input.ownedQueries && input.ownedQueries.length > 0) {
+    lines.push("");
+    lines.push("### 이미 우리 글이 검색 10위 안에 있는 검색어 (같은 검색어로 새 글 ❌)");
+    for (const item of input.ownedQueries.slice(0, 40)) {
+      lines.push(
+        `- "${item.query}" → ${item.page.replace(/^https?:\/\/[^/]+/, "")} | ${item.position.toFixed(1)}위 노출 ${item.impressions}`
+      );
+    }
+    lines.push(
+      "→ 같은 검색어로 새 글을 쓰면 기존 글과 순위를 나눠 먹습니다. keyword·제목이 이 검색어와 사실상 같으면 코드가 자동으로 버립니다." +
+        " 이 영역의 새 글은 다른 증상·다른 대상 등 **다른 검색어**를 잡을 때만 내세요."
+    );
   }
 
   lines.push("");
